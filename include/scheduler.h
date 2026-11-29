@@ -1,5 +1,6 @@
 #ifndef SCHEDULER_H
 #define SCHEDULER_H
+#include <time.h>
 #include "common.h"
 
 /* main 이 scheduler_start 에 넘기는 기본 동시 실행 수 */
@@ -9,6 +10,7 @@
 #define SCHEDULER_MAX_ARGS 1024          /* argv 최대 개수 */
 #define SCHEDULER_STOP_GRACE_MS 2000     /* stop_job: SIGTERM 후 SIGKILL 까지 유예 */
 #define SCHEDULER_SHUTDOWN_GRACE_MS 1000 /* scheduler_stop: 프로그램 종료 시 유예 */
+#define SCHEDULER_DEFAULT_LOG_DIR "logs" /* 파일 로그 기본 위치 (실행 위치 기준) */
 
 /* Start/stop called by main. Stop joins workers and cleans up owned children.
  * start: 0, -EINVAL (max_running 0 또는 상한 초과), -EALREADY, 기타 -errno.
@@ -44,4 +46,30 @@ int scheduler_stop_job(int job_id);
  *   CANCELED  사용자가 stop 한 작업 (대기 중 취소는 pid 0, 실행 중 중지는 term_signal 확인)
  * 종료 후에도 pid 는 기록용으로 남지만 이미 회수된 값이므로 제어에 쓰면 안 된다. */
 int scheduler_get_jobs(JobInfo *list, size_t cap);
+
+/* ---- 추가 인터페이스 (기존 함수는 그대로, 아래는 선택적으로 사용) ---- */
+
+/* 작업 시간 정보. JobInfo(common.h)를 바꾸지 않기 위해 별도 구조체로 제공한다.
+ * 시각은 CLOCK_REALTIME(표시용), 경과 시간은 CLOCK_MONOTONIC 으로 계산(시계 변경에 안전). */
+typedef struct {
+    struct timespec submit_time;  /* 등록 시각 */
+    struct timespec start_time;   /* 실행 시작 시각, 시작 전이면 {0,0} */
+    struct timespec end_time;     /* 종료(또는 대기 중 취소) 시각, 끝나기 전이면 {0,0} */
+    double wait_seconds;          /* 등록 -> 시작 (대기 중이면 지금까지, 취소면 취소까지) */
+    double run_seconds;           /* 시작 -> 종료 (실행 중이면 지금까지), 일시정지 시간 포함 */
+    double paused_seconds;        /* run_seconds 중 일시정지 상태였던 시간 */
+} JobTimes;
+
+/* job_id 의 시간 정보를 *out 에 복사. 0, -ENOENT(없는 작업), -EINVAL(out NULL). */
+int scheduler_get_job_times(int job_id, JobTimes *out);
+
+/* 파일 로그 위치 설정. scheduler_start 전에 호출해야 적용된다.
+ * 기본값은 SCHEDULER_DEFAULT_LOG_DIR. NULL 이면 파일 로그를 끈다 (메모리 로그는 항상 동작).
+ * 시작할 때마다 <dir>/run-YYYYMMDD-HHMMSS-<pid>/ 를 만들고 그 안에
+ * history.log, job-<id>.stdout, job-<id>.stderr 를 쓴다.
+ * 디렉터리를 만들 수 없으면 파일 로그만 꺼지고 스케줄러는 정상 시작된다. 0 또는 -errno. */
+int scheduler_set_log_dir(const char *dir);
+/* 현재 실행의 로그 디렉터리 경로를 buf 에 복사 (UI 안내용).
+ * 0, -ENOENT(파일 로그 꺼짐/실패), -ERANGE(buf 부족), -EINVAL. */
+int scheduler_get_log_dir(char *buf, size_t cap);
 #endif

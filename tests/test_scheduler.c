@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <ftw.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -97,6 +98,16 @@ static int child_main(int argc, char **argv)
         putchar('\n');
         printf("no-newline");
         return 0;
+    }
+    if (!strcmp(mode, "spawn-term")) {          /* 리더는 SIGTERM 에 죽고, 손자는 무시 */
+        pid_t gc = fork();
+        if (gc == 0) {
+            signal(SIGTERM, SIG_IGN);
+            printf("%d\n", (int)getpid());     /* 무시 설정 후 알림 (같은 stdout 파이프) */
+            fflush(stdout);
+            for (;;) pause();
+        }
+        for (;;) pause();
     }
     if (!strcmp(mode, "spawn")) {               /* 손자 프로세스를 만들고 기다림 */
         pid_t gc = fork();
@@ -593,8 +604,10 @@ static void test_shutdown_cleanup(void)
     int thr_before = count_dir("/proc/self/task");
     START(3);
     int thr_running = count_dir("/proc/self/task");
-    CHECK(thr_running == thr_before + 2, "threads %d -> %d, want +2 (scheduler, output)",
-          thr_before, thr_running);
+    int want_threads = 2 + (scheduler_get_log_dir((char[8]){0}, 8) != -ENOENT); /* +file writer */
+    CHECK(thr_running == thr_before + want_threads,
+          "threads %d -> %d, want +%d (scheduler, output[, file writer])",
+          thr_before, thr_running, want_threads);
 
     int a = add_child(0, "tick", "100000", "50", NULL);
     int b = add_child(0, "ignore-term", NULL, NULL, NULL);
@@ -655,6 +668,262 @@ static void test_shutdown_cleanup(void)
     CHECK(count_dir("/proc/self/fd") == fd_before, "fd leak after restart");
 }
 
+
+/* ====================== 추가 기능: 시간 기록 / 파일 로그 / 그룹 정리 ====================== */
+
+static char log_root[256];          /* 테스트 전체에서 쓰는 임시 로그 디렉터리 */
+
+static double abs_d(double x) { return x < 0 ? -x : x; }   /* math.h(-lm) 없이 */
+
+static double ts_seconds(struct timespec t) { return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+
+static double realtime_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return ts_seconds(t);
+}
+
+static void test_job_times(void)
+{
+    START(1);
+    double t0 = realtime_now();
+    int blk = add_child(0, "sleep", "300", NULL, NULL);
+    int job = add_child(0, "sleep", "200", NULL, NULL);     /* blocker 뒤에서 약 0.3초 대기 */
+    int q = add_child(0, "sleep", "100", NULL, NULL);
+
+    JobTimes t;
+    CHECK(scheduler_get_job_times(job, &t) == 0, "get_job_times failed");
+    CHECK(abs_d(ts_seconds(t.submit_time) - t0) < 0.5, "submit_time not near now");
+    CHECK(t.start_time.tv_sec == 0 && t.end_time.tv_sec == 0 && t.run_seconds == 0,
+          "queued job must not have start/end time");
+
+    CHECK(scheduler_stop_job(q) == 0, "cancel");
+    CHECK(scheduler_get_job_times(q, &t) == 0 && t.start_time.tv_sec == 0 &&
+          t.end_time.tv_sec != 0 && t.run_seconds == 0, "canceled queued job times");
+
+    JobInfo done;
+    CHECK(wait_done(job, 3000, &done) == 0 && done.status == JOB_FINISHED, "job finish");
+    CHECK(scheduler_get_job_times(job, &t) == 0, "get_job_times");
+    CHECK(t.wait_seconds > 0.25 && t.wait_seconds < 0.6, "wait %.3f, want ~0.3", t.wait_seconds);
+    CHECK(t.run_seconds > 0.18 && t.run_seconds < 0.5, "run %.3f, want ~0.2", t.run_seconds);
+    CHECK(abs_d((ts_seconds(t.end_time) - ts_seconds(t.start_time)) - t.run_seconds) < 0.05,
+          "end-start (%.3f) != run_seconds (%.3f)",
+          ts_seconds(t.end_time) - ts_seconds(t.start_time), t.run_seconds);
+    double frozen = t.run_seconds;
+    sleep_ms(100);
+    scheduler_get_job_times(job, &t);
+    CHECK(t.run_seconds == frozen, "finished job's run time keeps growing");
+    wait_done(blk, 3000, NULL);
+
+    /* 일시정지 시간 */
+    int p = add_child(0, "tick", "1000", "20", NULL);
+    wait_status(p, JOB_RUNNING, 2000);
+    scheduler_pause_job(p);
+    sleep_ms(300);
+    CHECK(scheduler_get_job_times(p, &t) == 0 && t.paused_seconds > 0.25,
+          "paused (in progress) %.3f", t.paused_seconds);
+    scheduler_resume_job(p);
+    sleep_ms(100);
+    scheduler_stop_job(p);
+    wait_done(p, 3000, NULL);
+    scheduler_get_job_times(p, &t);
+    CHECK(t.paused_seconds > 0.25 && t.paused_seconds < 0.5 && t.run_seconds > t.paused_seconds,
+          "paused %.3f run %.3f", t.paused_seconds, t.run_seconds);
+
+    CHECK(scheduler_get_job_times(9999, &t) == -ENOENT, "unknown id");
+    CHECK(scheduler_get_job_times(job, NULL) == -EINVAL, "NULL out");
+    scheduler_stop();
+}
+
+static char *slurp(const char *path, size_t *len)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    fstat(fd, &st);
+    char *buf = malloc((size_t)st.st_size + 1);
+    size_t got = 0;
+    while (buf && got < (size_t)st.st_size) {
+        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (buf) buf[got] = '\0';
+    if (len) *len = got;
+    return buf;
+}
+
+/* history.log 에서 job=<id> event=<ev> 인 줄을 찾아 needle 을 포함하는지 */
+static int history_has(const char *hist, int id, const char *ev, const char *needle)
+{
+    char key[64];
+    snprintf(key, sizeof(key), " job=%d event=%s ", id, ev);
+    for (const char *line = hist; line && *line;) {
+        const char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        char buf[1024];
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, line, len);
+        buf[len] = '\0';
+        if (strstr(buf, key) && (!needle || strstr(buf, needle))) return 1;
+        line = nl ? nl + 1 : NULL;
+    }
+    return 0;
+}
+
+static void test_file_logging(void)
+{
+    START(3);
+    char dir[512];
+    CHECK(scheduler_get_log_dir(dir, sizeof(dir)) == 0, "log dir not created");
+    CHECK(strncmp(dir, log_root, strlen(log_root)) == 0 && strstr(dir, "/run-"), "log dir '%s'", dir);
+    CHECK(scheduler_get_log_dir(dir, 4) == -ERANGE, "small buffer should be -ERANGE");
+    CHECK(scheduler_set_log_dir("/tmp") == -EBUSY, "set_log_dir while running should be -EBUSY");
+
+    /* 슬롯 3개를 오래 걸리는 작업이 먼저 차지하게 해서, 마지막 작업이 확실히 대기 상태일 때 취소한다 */
+    int paused = add_child(0, "tick", "1000", "20", NULL);
+    int flood = add_child(0, "flood", "200000", NULL, NULL);
+    int both = add_child(0, "both", NULL, NULL, NULL);
+    int fail = add_child(0, "exit", "7", NULL, NULL);
+    int queued = add_child(9, "sleep", "100", NULL, NULL);   /* 우선순위가 가장 낮아 마지막 */
+    JobInfo qj;
+    CHECK(get_job(queued, &qj) == 0 && qj.status == JOB_QUEUED, "job should still be queued");
+    CHECK(scheduler_stop_job(queued) == 0, "cancel queued");
+
+    /* 파일 쓰기가 진행되는 동안에도 조회 함수가 빨리 돌아오는지 (응답성) */
+    long long worst = 0;
+    JobInfo list[16];
+    OutputLog logs[OUTPUT_LOG_CAPACITY];
+    for (int i = 0; i < 200; ++i) {
+        long long a = now_ms();
+        scheduler_get_jobs(list, 16);
+        output_get_log(flood, logs, OUTPUT_LOG_CAPACITY);
+        long long el = now_ms() - a;
+        if (el > worst) worst = el;
+        sleep_ms(1);
+    }
+    CHECK(worst < 50, "query latency up to %lld ms during heavy file logging", worst);
+
+    wait_status(paused, JOB_RUNNING, 2000);
+    scheduler_pause_job(paused);
+    wait_status(paused, JOB_PAUSED, 1000);
+    scheduler_resume_job(paused);
+    scheduler_stop_job(paused);
+    JobInfo done;
+    CHECK(wait_done(flood, 15000, &done) == 0 && done.status == JOB_FINISHED, "flood finish");
+    wait_done(both, 3000, NULL);
+    wait_done(fail, 3000, NULL);
+    wait_done(paused, 3000, NULL);
+
+    scheduler_stop();   /* writer 스레드가 큐를 모두 비운 뒤 끝나므로 이후 파일 검사가 안전 */
+
+    char path[700];
+    size_t len;
+    snprintf(path, sizeof(path), "%s/job-%d.stdout", dir, flood);
+    char *data = slurp(path, &len);
+    size_t want = 0;
+    for (int i = 0; i < 200000; ++i) {
+        char tmp[32];
+        want += (size_t)snprintf(tmp, sizeof(tmp), "line %d\n", i);
+    }
+    CHECK(data && len == want, "flood stdout file %zu bytes, want %zu (no line limit, no loss)", len, want);
+    CHECK(data && !strncmp(data, "line 0\nline 1\n", 14) && strstr(data, "line 199999\n"), "flood file content");
+    free(data);
+
+    snprintf(path, sizeof(path), "%s/job-%d.stdout", dir, both);
+    data = slurp(path, NULL);
+    CHECK(data && !strcmp(data, "out-1\nout-2\nout-3\n"), "both stdout file '%s'", data ? data : "(none)");
+    free(data);
+    snprintf(path, sizeof(path), "%s/job-%d.stderr", dir, both);
+    data = slurp(path, NULL);
+    CHECK(data && !strcmp(data, "err-1\nerr-2\nerr-3\n"), "both stderr file '%s'", data ? data : "(none)");
+    free(data);
+    snprintf(path, sizeof(path), "%s/job-%d.stdout", dir, queued);
+    CHECK(access(path, F_OK) != 0, "canceled queued job should have no output file");
+
+    snprintf(path, sizeof(path), "%s/history.log", dir);
+    char *hist = slurp(path, NULL);
+    CHECK(hist != NULL, "history.log missing");
+    if (hist) {
+        CHECK(history_has(hist, both, "SUBMIT", "cmd=") && history_has(hist, both, "START", "wait=") &&
+              history_has(hist, both, "END", "status=FINISHED pid="), "both history");
+        CHECK(history_has(hist, both, "END", "exit=0 signal=0 wait="), "both END fields");
+        CHECK(history_has(hist, fail, "END", "status=FAILED") && history_has(hist, fail, "END", "exit=7"),
+              "failed job history");
+        CHECK(history_has(hist, queued, "SUBMIT", "priority=9") &&
+              history_has(hist, queued, "END", "status=CANCELED pid=0") &&
+              !history_has(hist, queued, "START", NULL), "canceled queued history");
+        CHECK(history_has(hist, paused, "PAUSE", NULL) && history_has(hist, paused, "RESUME", NULL) &&
+              history_has(hist, paused, "STOP", NULL) &&
+              history_has(hist, paused, "END", "signal=15"), "pause/resume/stop history");
+        CHECK(!strstr(hist, "LOG_DROPPED"), "file data dropped unexpectedly");
+        free(hist);
+    }
+}
+
+static void test_file_logging_options(void)
+{
+    char buf[256];
+    /* 파일 로그 끔: 디렉터리도 스레드도 만들지 않는다 */
+    CHECK(scheduler_set_log_dir(NULL) == 0, "disable log");
+    int before = count_dir(log_root);
+    int thr = count_dir("/proc/self/task");
+    START(2);
+    CHECK(count_dir("/proc/self/task") == thr + 2, "disabled logging should not start writer thread");
+    CHECK(scheduler_get_log_dir(buf, sizeof(buf)) == -ENOENT, "get_log_dir when disabled");
+    const char *v[] = {"/bin/echo", "no file", NULL};
+    int id = scheduler_add_job(v, 0);
+    CHECK(wait_done(id, 3000, NULL) == 0 && log_has(id, OUTPUT_STDOUT, "no file"), "memory log still works");
+    scheduler_stop();
+    CHECK(count_dir(log_root) == before, "run dir created while disabled");
+
+    /* 만들 수 없는 위치: 파일 로그만 꺼지고 스케줄러는 정상 동작 */
+    CHECK(scheduler_set_log_dir("/proc/aquarium-cannot-create") == 0, "set bad dir");
+    START(2);
+    CHECK(scheduler_get_log_dir(buf, sizeof(buf)) == -ENOENT, "bad dir should disable file log");
+    id = scheduler_add_job(v, 0);
+    CHECK(wait_done(id, 3000, NULL) == 0, "jobs must run without file log");
+    scheduler_stop();
+    CHECK(scheduler_set_log_dir("") == -EINVAL, "empty dir string");
+    scheduler_set_log_dir(log_root);
+}
+
+static void test_group_cleanup_after_leader_exit(void)
+{
+    START(3);
+    /* 리더는 SIGTERM 으로 바로 죽지만 손자는 SIGTERM 을 무시한다.
+     * 리더를 회수하기 전에 그룹 전체에 SIGKILL 을 보내야 손자가 남지 않는다. */
+    int id = add_child(0, "spawn-term", NULL, NULL, NULL);
+    OutputLog logs[4];
+    pid_t gc = 0;
+    long long end = now_ms() + 2000;
+    while (now_ms() < end && gc == 0) {
+        if (output_get_log(id, logs, 4) > 0) gc = (pid_t)atoi(logs[0].text);
+        else sleep_ms(5);
+    }
+    CHECK(gc > 0, "grandchild pid not reported");
+    long long t0 = now_ms();
+    CHECK(scheduler_stop_job(id) == 0, "stop");
+    JobInfo done;
+    /* 손자가 파이프를 잡고 있으므로 drained 까지 기다리면 손자 종료도 확인된다 */
+    CHECK(wait_done(id, 1500, &done) == 0, "job/grandchild not cleaned up");
+    CHECK(now_ms() - t0 < SCHEDULER_STOP_GRACE_MS, "cleanup waited for SIGKILL grace (%lld ms)", now_ms() - t0);
+    CHECK(done.status == JOB_CANCELED && done.term_signal == SIGTERM, "status %d sig %d",
+          done.status, done.term_signal);
+    end = now_ms() + 1000;
+    while (now_ms() < end && gc > 0 && kill(gc, 0) == 0 && proc_state(gc) != 'Z') sleep_ms(10);
+    CHECK(gc > 0 && (kill(gc, 0) == -1 || proc_state(gc) == 'Z'), "grandchild %d survived", (int)gc);
+    scheduler_stop();
+}
+
+static int rm_entry(const char *path, const struct stat *sb, int flag, struct FTW *ftw)
+{
+    (void)sb; (void)flag; (void)ftw;
+    return remove(path);
+}
+
 /* ====================== main ====================== */
 
 typedef struct { const char *name; void (*fn)(void); } TestCase;
@@ -670,6 +939,11 @@ int main(int argc, char **argv)
     snprintf(order_file, sizeof(order_file), "/tmp/pa_order_%d.txt", (int)getpid());
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    /* 파일 로그는 저장소가 아닌 임시 디렉터리에 쓰고, 끝나면 지운다 */
+    snprintf(log_root, sizeof(log_root), "/tmp/pa_logs_XXXXXX");
+    if (!mkdtemp(log_root)) { perror("mkdtemp"); return 1; }
+    scheduler_set_log_dir(log_root);
+
     const TestCase tests[] = {
         {"register and run, PATH lookup", test_basic_run},
         {"stdout/stderr separation", test_stdout_stderr},
@@ -683,6 +957,10 @@ int main(int argc, char **argv)
         {"heavy output and partial lines", test_heavy_output},
         {"invalid input and exec failure", test_invalid_inputs},
         {"shutdown cleanup (children, threads, fds)", test_shutdown_cleanup},
+        {"job times (submit/start/end/run/paused)", test_job_times},
+        {"file logging (stdout/stderr files, history.log)", test_file_logging},
+        {"file logging disabled / bad directory", test_file_logging_options},
+        {"process group cleanup after leader exit", test_group_cleanup_after_leader_exit},
     };
     int failed_tests = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
@@ -694,5 +972,6 @@ int main(int argc, char **argv)
     }
     printf("\n%zu tests, %d failed (%d/%d checks passed)\n",
            sizeof(tests) / sizeof(tests[0]), failed_tests, checks - failures, checks);
+    nftw(log_root, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
     return failures ? 1 : 0;
 }

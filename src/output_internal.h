@@ -5,7 +5,7 @@
  * include/output.h 의 output_get_log() 만 사용하면 된다.
  *
  * 잠금 순서(교착 상태 방지 규칙):
- *   scheduler mutex  ->  output mutex
+ *   scheduler mutex  ->  output mutex  ->  file queue mutex (가장 안쪽, 잡은 채 다른 잠금 금지)
  * scheduler.c 는 자신의 mutex 를 잡은 채로 아래 함수를 호출할 수 있지만,
  * output.c 는 자신의 mutex 를 잡은 채로 scheduler 함수를 절대 호출하지 않는다.
  */
@@ -16,11 +16,17 @@
 /* 작업 하나가 보관하는 최대 로그 레코드 수 (오래된 것부터 버려짐) */
 #define OUTPUT_LOG_CAPACITY 256
 
-/* poll 스레드를 시작한다. on_child_event 는 SIGCHLD 가 도착했을 때
- * poll 스레드가 (output mutex 없이) 호출하는 콜백이다. 0 또는 -errno. */
-int output_start(void (*on_child_event)(void));
-/* poll 스레드를 종료/join 하고, 남은 출력을 마저 읽은 뒤 모든 FD 와 로그를 해제한다. */
+/* poll 스레드(와 run_dir 가 있으면 file writer 스레드)를 시작한다.
+ * on_child_event 는 SIGCHLD 가 도착했을 때 poll 스레드가 (output mutex 없이) 호출하는 콜백.
+ * run_dir: 작업별 로그 파일과 history.log 를 쓸 디렉터리 (이미 존재해야 함), NULL 이면 파일 로그 끔.
+ * 0 또는 -errno. */
+int output_start(void (*on_child_event)(void), const char *run_dir);
+/* poll 스레드를 종료/join 하고, 남은 출력을 마저 읽고, 파일 쓰기 큐를 모두 비운 뒤
+ * writer 스레드를 join 하고 모든 FD 와 로그를 해제한다. */
 void output_stop(void);
+/* 작업 이력 한 줄(개행 포함)을 history.log 에 쓰도록 큐에 넣는다. 파일 I/O 는 하지 않음. */
+void output_log_event(const char *line);
+int output_file_logging_enabled(void);
 
 /* scheduler_add_job 시점에 빈 로그를 만든다 (대기 중 작업도 조회 가능하도록). */
 int output_add_job(int job_id);
