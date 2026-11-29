@@ -504,8 +504,6 @@ int ui_run(void)
         if (mode==REGISTER) {
             size_t len=strlen(input);
             if (k==27) { mode=BROWSE; log_focus=1; }
-        if (k=='l') { log_focus=1; continue; }
-        if (k=='w') { wide=1; continue; }
             else if (k=='\t') priority=(priority+1)%3;
             else if (k=='\n' || k==KEY_ENTER) {
                 char copy[sizeof(input)];
