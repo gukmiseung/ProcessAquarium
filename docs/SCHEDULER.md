@@ -58,4 +58,4 @@ int m = output_get_log(job_id, logs, 100);    /* 최근 m 줄, 오래된 것부�
 
 ## 테스트
 
-`make test-scheduler` — UI/모니터 없이 실제 자식 프로세스로 12개 시나리오를 검증합니다. 테스트용 자식 프로그램은 테스트 실행 파일 자신을 `--child <mode>` 로 다시 실행해 사용하므로 Makefile 을 수정할 필요가 없습니다. 실행 시간은 약 10초입니다(SIGKILL 유예 시간 검증 포함).
+`make test-scheduler` — UI/모니터 없이 실제 자식 프로세스로 12개 시나리오를 검증합니다. 테스트용 자식 프로그램은 테스트 실행 파일 자신을 `--child <mode>` 로 다시 실행해 사용하므로 Makefile 을 수정할 필요가 없습니다. 실행 시간은 약 5~6초입니다(SIGKILL 유예 시간 검증 포함).
