@@ -41,11 +41,14 @@
 #include "scheduler.h"
 #include "output.h"
 #include "output_internal.h"
+#include <stdbool.h>
 
 extern char **environ;
 
 /* 내부 작업 레코드: 공개 정보(JobInfo) + 실행에 필요한 비공개 정보 */
 typedef struct {
+    size_t profile;
+    SchedulerDecision decision;
     JobInfo info;               /* scheduler_get_jobs 로 복사되는 부분 */
     char **argv;                /* 깊은 복사한 인자 (실행 후 해제) */
     char *path;                 /* PATH 에서 찾아 둔 실행 파일 경로 */
@@ -96,6 +99,81 @@ static int ts_before(const struct timespec *a, const struct timespec *b)
 static double mono_diff(const struct timespec *from, const struct timespec *to)
 {
     return (double)(to->tv_sec - from->tv_sec) + (double)(to->tv_nsec - from->tv_nsec) / 1e9;
+}
+
+/* A profile is shared by identical argv vectors during one scheduler session. */
+typedef struct {
+    int64_t recent[5], median;
+    size_t samples, cursor;
+} RuntimeProfile;
+
+static RuntimeProfile profiles[SCHEDULER_MAX_JOBS];
+static int64_t sorted_times[SCHEDULER_MAX_JOBS];
+static size_t time_count;
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static bool same_command(char **a, char **b)
+{
+    while (*a && *b && strcmp(*a, *b) == 0) { ++a; ++b; }
+    return !*a && !*b;
+}
+
+static int64_t median(const int64_t *sorted, size_t count)
+{
+    return (sorted[(count - 1) / 2] + sorted[count / 2]) / 2;
+}
+
+static void insert_sorted(int64_t *values, size_t count, int64_t value)
+{
+    while (count && values[count - 1] > value) {
+        values[count] = values[count - 1];
+        --count;
+    }
+    values[count] = value;
+}
+
+static void record_runtime(Job *job)
+{
+    int64_t elapsed = (int64_t)(1000 * mono_diff(&job->start_mono, &job->end_mono));
+    if (elapsed < 1) elapsed = 1;
+    RuntimeProfile *profile = &profiles[job->profile];
+    profile->recent[profile->cursor] = elapsed;
+    profile->cursor = (profile->cursor + 1) % 5;
+    if (profile->samples < 5) ++profile->samples;
+    int64_t sorted[5];
+    for (size_t i = 0; i < profile->samples; ++i)
+        insert_sorted(sorted, i, profile->recent[i]);
+    profile->median = median(sorted, profile->samples);
+    insert_sorted(sorted_times, time_count++, elapsed);
+}
+
+static SchedulerDecision evaluate(const Job *job, int64_t now)
+{
+    RuntimeProfile *profile = &profiles[job->profile];
+    SchedulerDecision d = {.wait_ms = now - ((int64_t)job->submit_mono.tv_sec * 1000 + job->submit_mono.tv_nsec / 1000000)};
+    d.samples = profile->samples;
+    d.estimate_ms = profile->median;
+    if (!d.samples && time_count) {
+        d.global_estimate = 1;
+        d.estimate_ms = median(sorted_times, time_count);
+        d.samples = time_count;
+    }
+    d.protected_wait = d.wait_ms >= 30000;
+    if (d.estimate_ms) d.ratio = 1.0 + (double)d.wait_ms / d.estimate_ms;
+    return d;
+}
+
+/* Candidates are visited in registration order. Strict comparison keeps FIFO ties. */
+static bool outranks(SchedulerDecision a, SchedulerDecision b)
+{
+    if (a.protected_wait != b.protected_wait) return a.protected_wait;
+    return !a.protected_wait && a.ratio > b.ratio;
 }
 
 static int is_set(const struct timespec *t)
@@ -445,7 +523,7 @@ static void launch_job_locked(Job *j)
     }
     /* 읽기 끝 소유권을 output 모듈로 넘긴다 (실패 시 output 이 닫음) */
     output_attach_pipes(j->info.job_id, outp[0], errp[0]);
-    release_exec_data(j);       /* 실행이 끝났으니 인자 복사본은 더 필요 없다 */
+    /* Keep argv as the exact history key until scheduler_stop. */
 }
 
 /* 대기 작업 중 다음 실행할 작업: 우선순위 숫자가 가장 작은 것, 같으면 먼저 등록된 것.
@@ -453,10 +531,17 @@ static void launch_job_locked(Job *j)
 static Job *pick_next_locked(void)
 {
     Job *best = NULL;
+    int64_t now = monotonic_ms();
     for (size_t i = 0; i < job_count; ++i) {
         Job *j = jobs[i];
         if (j->info.status != JOB_QUEUED) continue;
-        if (!best || j->info.priority < best->info.priority)
+        j->decision = evaluate(j, now);
+        if (!best || (j->decision.protected_wait && !best->decision.protected_wait) ||
+            (!best->decision.protected_wait &&
+             (j->info.priority < best->info.priority ||
+              (j->info.priority == SCHEDULER_AUTO_PRIORITY &&
+               best->info.priority == SCHEDULER_AUTO_PRIORITY &&
+               outranks(j->decision, best->decision)))))
             best = j;
     }
     return best;
@@ -487,7 +572,8 @@ static void apply_wait_status_locked(Job *j, int st)
     else if (j->exec_errno || j->info.term_signal || j->info.exit_code != 0)
         set_status_locked(j, JOB_FAILED);       /* 실행 실패, 비정상 종료 코드, 시그널 종료 */
     else
-        set_status_locked(j, JOB_FINISHED);     /* exit(0) */
+        set_status_locked(j, JOB_FINISHED);
+    if (j->info.status == JOB_FINISHED && !j->paused_total && !shutting_down) record_runtime(j);
 }
 
 /*
@@ -771,7 +857,8 @@ void scheduler_stop(void)
     }
     free(jobs);
     jobs = NULL;
-    job_count = job_alloc = 0;
+    job_count = job_alloc = time_count = 0;
+    memset(profiles, 0, sizeof(profiles));
     pthread_cond_destroy(&sched_cond);
     started = 0;
     shutting_down = 0;
@@ -845,6 +932,13 @@ int scheduler_add_job(const char *const argv[], int priority)
         release_exec_data(j);
         free(j);
         return rc;
+    }
+    j->profile = job_count;
+    for (size_t i = 0; i < job_count; ++i) {
+        if (jobs[i]->argv && same_command(jobs[i]->argv, j->argv)) {
+            j->profile = jobs[i]->profile;
+            break;
+        }
     }
     jobs[job_count++] = j;
     log_event_locked(j, "SUBMIT");
@@ -969,4 +1063,14 @@ int scheduler_get_log_dir(char *buf, size_t cap)
     }
     pthread_mutex_unlock(&sched_lock);
     return rc;
+}
+int scheduler_get_decision(int id, SchedulerDecision *decision)
+{
+    if (!decision) return -EINVAL;
+    pthread_mutex_lock(&sched_lock);
+    Job *job = find_job_locked(id);
+    if (job) *decision = job->info.status == JOB_QUEUED
+        ? evaluate(job, monotonic_ms()) : job->decision;
+    pthread_mutex_unlock(&sched_lock);
+    return job ? 0 : -ENOENT;
 }

@@ -153,3 +153,5 @@ int scheduler_get_job_times(int id,JobTimes *out)
 }
 int scheduler_set_log_dir(const char *dir) { (void)dir; return 0; }
 int scheduler_get_log_dir(char *buf,size_t cap) { (void)buf; (void)cap; return -ENOENT; }
+
+int scheduler_get_decision(int id, SchedulerDecision *d) { (void)id; *d=(SchedulerDecision){0}; return 0; }

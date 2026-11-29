@@ -3,6 +3,18 @@
 #include <time.h>
 #include "common.h"
 
+#include <limits.h>
+#define SCHEDULER_AUTO_PRIORITY INT_MAX
+/* Live score while queued, frozen at dispatch afterwards. Zero samples means FIFO. */
+typedef struct {
+    int64_t wait_ms, estimate_ms;
+    size_t samples;
+    double ratio;
+    int global_estimate, protected_wait;
+} SchedulerDecision;
+int scheduler_get_decision(int id, SchedulerDecision *decision);
+
+
 /* main 이 scheduler_start 에 넘기는 기본 동시 실행 수 */
 #define SCHEDULER_DEFAULT_MAX_RUNNING 3
 #define SCHEDULER_MAX_RUNNING_LIMIT 64   /* max_running 허용 상한 */

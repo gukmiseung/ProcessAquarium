@@ -33,8 +33,12 @@ test-ui: $(BUILD)/test_ui
 test-monitor: $(BUILD)/test_monitor
 	./$(BUILD)/test_monitor
 
-test-scheduler: $(BUILD)/test_scheduler
+$(BUILD)/test_hrrn: tests/test_hrrn.c $(SCHEDULER_SRC) $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) -o $@ $(LDLIBS)
+
+test-scheduler: $(BUILD)/test_scheduler $(BUILD)/test_hrrn
 	./$(BUILD)/test_scheduler
+	./$(BUILD)/test_hrrn
 
 test: test-monitor test-scheduler
 

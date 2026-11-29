@@ -313,7 +313,13 @@ static void aquarium(const View *v,int first,int lanes,int split,int sel,double 
         y=3+slot;
         if (sel==i) attron(A_REVERSE);
         char line[128];
-        if (e->j.job_id) snprintf(line,sizeof(line),"#%d %-8s p%d %.65s",e->j.job_id,status(e->j.status),e->j.priority,e->j.command);
+        if (e->j.job_id && e->j.status == JOB_QUEUED) {
+            SchedulerDecision d = {0};
+            scheduler_get_decision(e->j.job_id, &d);
+            snprintf(line,sizeof(line),"#%d QUEUED %.1fs %s %.1f %.45s", e->j.job_id,
+                     d.wait_ms/1000.0, d.protected_wait ? "protected" : d.samples ? "HRRN" : "FIFO",
+                     d.ratio, e->j.command);
+        } else if (e->j.job_id) snprintf(line,sizeof(line),"#%d %-8s %.65s", e->j.job_id,status(e->j.status),e->j.command);
         else snprintf(line,sizeof(line),"%d %c %.65s",e->p.pid,e->p.state,e->p.name);
         label(y,split+2,line,COLS-split-3);
         attrset(A_NORMAL);
@@ -401,7 +407,7 @@ static void details(const Entry *e,int bottom,int split)
         label(9,x,"Output unavailable",width);
         return;
     }
-    int n=snprintf(line,sizeof(line),"Job #%d  %s  priority %d",e->j.job_id,status(e->j.status),e->j.priority);
+    int n=snprintf(line,sizeof(line),"Job #%d  %s",e->j.job_id,status(e->j.status));
     if (e->j.term_signal) snprintf(line+n,sizeof(line)-n,"  signal %d",e->j.term_signal);
     else if (done(e->j.status) && e->j.exit_code>=0) snprintf(line+n,sizeof(line)-n,"  exit %d",e->j.exit_code);
     else if (!e->p.pid && e->j.pid) snprintf(line+n,sizeof(line)-n,"  PID %d",e->j.pid);
@@ -416,6 +422,11 @@ static void details(const Entry *e,int bottom,int split)
         snprintf(line,sizeof(line),"Run %.1fs  Wait %.1fs  Paused %.1fs",t.run_seconds,t.wait_seconds,t.paused_seconds);
         label(7,x,line,width);
         snprintf(line,sizeof(line),"Time %s -> %s",started,ended);
+        SchedulerDecision d;
+        if (scheduler_get_decision(e->j.job_id,&d)==0 && d.samples)
+            snprintf(line,sizeof(line),"%s %.2f | est %.2fs (%s n=%zu)",
+                     d.protected_wait ? "Protected" : "HRRN",d.ratio,d.estimate_ms/1000.0,
+                     d.global_estimate ? "all" : "same",d.samples);
         label(8,x,line,width);
     }
     char dir[256];
@@ -450,7 +461,7 @@ int ui_run(void)
     int submitted_job=0;
     int log_focus=1, wide=0;
     size_t log_top=SIZE_MAX; /* Follow the newest event until the user scrolls. */
-    int active=0,sel=0,mode=BROWSE,priority=1;
+    int active=0,sel=0,mode=BROWSE,priority=SCHEDULER_AUTO_PRIORITY;
     char input[PA_COMMAND_MAX]="";
     SystemInfo sys={0};
     {
@@ -552,7 +563,7 @@ int ui_run(void)
             for (int y=2;y<bottom;++y) mvhline(y,0,' ',COLS);
             panel(2,0,bottom-1,COLS-1," Register job ",JOB_FRAME);
             mvaddstr(3,2,"Space-separated arguments | Enter submits | Esc cancels");
-            mvprintw(5,2,"Priority %d (Tab cycles 0/1/2)",priority);
+            mvaddstr(5,2,"Automatic scheduling (HRRN)");
             size_t len=strlen(input), room=(size_t)COLS-6;
             label(7,2,input+(len>room ? len-room : 0),COLS-4);
         }
@@ -561,7 +572,7 @@ int ui_run(void)
         for (size_t i=tail;i<event_count;++i)
             label(bottom+1+(int)(i-tail),2,events[i],COLS-4);
         if (mode==REGISTER)
-            mvaddstr(LINES-1,0,"Type command | Tab priority | Enter submit | Esc cancel");
+            mvaddstr(LINES-1,0,"Type command | Enter submit | Esc cancel");
         else
             mvaddnstr(LINES-1,0,COLS>=88 ?
                       "Arrows/Enter view | a add job | p pause | r resume | c cancel | l log w wide q quit" :
@@ -571,7 +582,7 @@ int ui_run(void)
         if (mode==REGISTER) {
             size_t len=strlen(input);
             if (k==27) { mode=BROWSE; log_focus=1; }
-            else if (k=='\t') priority=(priority+1)%3;
+
             else if (k=='\n' || k==KEY_ENTER) {
                 char copy[sizeof(input)];
                 strcpy(copy,input);
@@ -586,7 +597,7 @@ int ui_run(void)
         if (k==27) { mode=BROWSE; log_focus=1; }
         if (k=='l') { log_focus=1; continue; }
         if (k=='w') { wide=1; continue; }
-        if (k=='a') {mode=REGISTER; input[0]=0; priority=1;}
+        if (k=='a') {mode=REGISTER; input[0]=0; priority=SCHEDULER_AUTO_PRIORITY;}
 
         if (v->n && k=='\t') sel=(sel+1)%v->n;
         if (k==KEY_DOWN && sel+1<v->n) ++sel;
