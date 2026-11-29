@@ -139,3 +139,17 @@ int output_get_log(int id,OutputLog *out,size_t cap)
     memcpy(out,history+n-take,take*sizeof(*out));
     return (int)take;
 }
+int scheduler_get_job_times(int id,JobTimes *out)
+{
+    if (!out) return -EINVAL;
+    for (int i=0;i<count;++i) {
+        if (jobs[i].job_id!=id) continue;
+        memset(out,0,sizeof(*out));  /* fixtures carry no timing */
+        clock_gettime(CLOCK_REALTIME,&out->submit_time);
+        if (jobs[i].status!=JOB_QUEUED) out->start_time=out->submit_time;
+        return 0;
+    }
+    return -ENOENT;
+}
+int scheduler_set_log_dir(const char *dir) { (void)dir; return 0; }
+int scheduler_get_log_dir(char *buf,size_t cap) { (void)buf; (void)cap; return -ENOENT; }

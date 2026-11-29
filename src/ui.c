@@ -30,7 +30,14 @@ typedef char Event[256];
 static Event *events;
 static size_t event_count, event_capacity;
 static int history_error;
+/* Finished jobs stay visible so their output and timing can still be opened. */
+enum { KEEP_DONE=4 };
+static int pinned_job;  /* job open in the detail view; kept even if older */
 static int cols_hit[2 * CAP], widths[2 * CAP];
+static int done(JobStatus s)
+{
+    return s==JOB_FINISHED || s==JOB_FAILED || s==JOB_CANCELED;
+}
 static const char *status(JobStatus s)
 {
     static const char *names[] = {"queued","running","paused","stopping","finished","failed","canceled"};
@@ -74,11 +81,16 @@ static int sample(View *v, const View *old)
     int nj = scheduler_get_jobs(jobs,CAP);
     if (np < 0 || nj < 0) return -1;
     int used[CAP] = {0};
+    int keep[CAP] = {0}, kept = 0;
+    for (int i=nj-1; i>=0; --i)  /* newest finished jobs first */
+        if (done(jobs[i].status) && (kept<KEEP_DONE || jobs[i].job_id==pinned_job)) {
+            keep[i]=1;
+            if (jobs[i].job_id!=pinned_job) ++kept;
+        }
     v->n = 0;
     for (int i=0; i<nj; ++i) {
         Entry e = {.j=jobs[i]};
-        if (e.j.status == JOB_FINISHED || e.j.status == JOB_FAILED ||
-            e.j.status == JOB_CANCELED)
+        if (done(e.j.status) && !keep[i])
             continue;
         if (e.j.pid > 0 && (e.j.status == JOB_RUNNING || e.j.status == JOB_PAUSED || e.j.status == JOB_STOPPING))
             for (int k=0; k<np; ++k)
@@ -123,7 +135,11 @@ static int sample(View *v, const View *old)
             if (p->p.ppid!=e->p.ppid) log_event("PID %d parent %d -> %d",e->p.pid,p->p.ppid,e->p.ppid);
             if (p->p.state!=e->p.state) log_event("PID %d state %c -> %c",e->p.pid,p->p.state,e->p.state);
         }
-        if (p->j.status!=e->j.status) log_event("Job #%d %s",e->j.job_id,status(e->j.status));
+        if (p->j.status!=e->j.status) {
+            if (e->j.term_signal) log_event("Job #%d %s (signal %d)",e->j.job_id,status(e->j.status),e->j.term_signal);
+            else if (done(e->j.status) && e->j.exit_code>=0) log_event("Job #%d %s (exit %d)",e->j.job_id,status(e->j.status),e->j.exit_code);
+            else log_event("Job #%d %s",e->j.job_id,status(e->j.status));
+        }
     }
     for (int i=0; i<old->n; ++i) {
         const Entry *previous = &old->items[i];
@@ -363,12 +379,12 @@ static struct {
     uint64_t last;
 } console;
 
-static void draw_output(int job,int x,int width,int height)
+static void draw_output(int job,int top,int x,int width,int height)
 {
     static OutputLog batch[CONSOLE_ROWS];
     if (!console.pad) console.pad=newpad(CONSOLE_ROWS,CONSOLE_COLS);
     if (!console.pad) {
-        label(8,x,"Output buffer unavailable",width);
+        label(top,x,"Output buffer unavailable",width);
         return;
     }
     if (console.job!=job) {
@@ -378,7 +394,7 @@ static void draw_output(int job,int x,int width,int height)
     }
     int n=output_get_log(job,batch,CONSOLE_ROWS);
     if (n<0) {
-        label(8,x,"Output unavailable",width);
+        label(top,x,"Output unavailable",width);
         return;
     }
     for (int i=0;i<n;++i) {
@@ -400,11 +416,11 @@ static void draw_output(int job,int x,int width,int height)
         if (console.count<CONSOLE_ROWS) ++console.count;
     }
     int visible=console.count<height ? console.count : height;
-    if (!visible) label(8,x,"Waiting for output...",width);
+    if (!visible) label(top,x,"Waiting for output...",width);
     int cols=width<CONSOLE_COLS ? width : CONSOLE_COLS;
     for (int i=0;i<visible;++i) {
         int row=(console.next-visible+i+CONSOLE_ROWS)%CONSOLE_ROWS;
-        copywin(console.pad,stdscr,row,0,8+i,x,8+i,x+cols-1,0);
+        copywin(console.pad,stdscr,row,0,top+i,x,top+i,x+cols-1,0);
     }
 }
 static void details(const Entry *e,int bottom,int split)
@@ -415,14 +431,10 @@ static void details(const Entry *e,int bottom,int split)
 
     label(3,x,e->j.job_id ? e->j.command : e->p.name,width);
     if (e->p.pid) {
-        snprintf(line,sizeof(line),"PID %d  PPID %d  %c",e->p.pid,e->p.ppid,e->p.state);
+        snprintf(line,sizeof(line),"PID %d  PPID %d  %c: %s",e->p.pid,e->p.ppid,e->p.state,process_state(e->p.state));
         label(4,x,line,width);
         snprintf(line,sizeof(line),"CPU %.1f%%  RSS %ld KiB",e->p.cpu_usage,e->p.memory_kb);
         label(5,x,line,width);
-    }
-    if (e->p.pid) {
-        snprintf(line,sizeof(line),"%c: %s",e->p.state,process_state(e->p.state));
-        label(7,x,line,width);
     }
     if (e->adopted) label(10,x,"Parent changed (observed)",width);
     if (!e->j.job_id) {
@@ -430,9 +442,35 @@ static void details(const Entry *e,int bottom,int split)
         label(9,x,"Output unavailable",width);
         return;
     }
-    snprintf(line,sizeof(line),"Job #%d  %s  priority %d",e->j.job_id,status(e->j.status),e->j.priority);
+    int n=snprintf(line,sizeof(line),"Job #%d  %s  priority %d",e->j.job_id,status(e->j.status),e->j.priority);
+    if (e->j.term_signal) snprintf(line+n,sizeof(line)-n,"  signal %d",e->j.term_signal);
+    else if (done(e->j.status) && e->j.exit_code>=0) snprintf(line+n,sizeof(line)-n,"  exit %d",e->j.exit_code);
+    else if (!e->p.pid && e->j.pid) snprintf(line+n,sizeof(line)-n,"  PID %d",e->j.pid);
     label(6,x,line,width);
-    draw_output(e->j.job_id,x,width,bottom-9);
+    /* Timing and log location, kept short enough for the narrow side panel. */
+    JobTimes t;
+    if (scheduler_get_job_times(e->j.job_id,&t)==0) {
+        char started[16]="--:--:--", ended[16]="--:--:--";
+        struct tm tm;
+        if (t.start_time.tv_sec && localtime_r(&t.start_time.tv_sec,&tm)) strftime(started,sizeof(started),"%H:%M:%S",&tm);
+        if (t.end_time.tv_sec && localtime_r(&t.end_time.tv_sec,&tm)) strftime(ended,sizeof(ended),"%H:%M:%S",&tm);
+        snprintf(line,sizeof(line),"Run %.1fs  Wait %.1fs  Paused %.1fs",t.run_seconds,t.wait_seconds,t.paused_seconds);
+        label(7,x,line,width);
+        snprintf(line,sizeof(line),"Time %s -> %s",started,ended);
+        label(8,x,line,width);
+    }
+    char dir[256];
+    if (scheduler_get_log_dir(dir,sizeof(dir))==0) {
+        const char *run=strrchr(dir,'/');
+        run=run ? run+1 : dir;
+        if ((int)strlen(dir)+16<width) run=dir;   /* full path when it fits */
+        snprintf(line,sizeof(line),"Log %.100s/job-%d.*",run,e->j.job_id);
+    } else
+        snprintf(line,sizeof(line),"Log files off (memory only)");
+    attrset(A_DIM);
+    label(9,x,line,width);
+    attrset(A_NORMAL);
+    draw_output(e->j.job_id,10,x,width,bottom-11);
 }
 static int submit(char *input,int priority)
 {
@@ -456,11 +494,17 @@ int ui_run(void)
     int active=0,sel=0,mode=BROWSE,priority=1;
     char input[PA_COMMAND_MAX]="";
     SystemInfo sys={0};
+    {
+        char dir[256];
+        if (scheduler_get_log_dir(dir,sizeof(dir))==0) log_event("Job logs: %s",dir);
+        else log_event("Job log files off (memory only)");
+    }
     int system_ok=0,stale=0;
     double start=seconds(),next=start;
     for (;;) {
         double now=seconds();
         View *v=&frames[active];
+        pinned_job=(mode==DETAILS && sel<v->n) ? v->items[sel].j.job_id : 0;
         if (now>=next) {
             View *fresh=&frames[1-active];
             stale=sample(fresh,v)<0;
@@ -598,6 +642,7 @@ int ui_run(void)
     }
     if (console.pad) delwin(console.pad);
     memset(&console,0,sizeof(console));
+    pinned_job=0;
     free(events);
     events=NULL;
     event_count=event_capacity=0;

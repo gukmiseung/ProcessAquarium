@@ -87,7 +87,17 @@ logs/run-20261129-162001-12345/      ← 프로그램 실행마다 새 폴더 (�
 - 사용자가 중지한 작업의 리더가 먼저 죽고 손자가 SIGTERM 을 무시하며 남아 있으면, `waitid(..., WNOWAIT)` 로 종료만 확인하고 리더를 좀비로 둔 채 그룹 전체에 SIGKILL 을 보낸 뒤 회수합니다. 회수한 다음에는 그 그룹에 시그널을 보내지 않습니다.
 - `waitpid(-1)` 은 쓰지 않고 자기 자식 PID 로만 회수합니다.
 
-## UI 연동
+## UI 연동 (main 의 src/ui.c 와 연결 완료)
+
+main 브랜치의 UI 를 이 브랜치에 병합해 실제 스케줄러와 연결했습니다. UI 디자인(수족관, 물고기, 색, 패널 배치)은 그대로이고, 연동에 필요한 동작만 바꿨습니다.
+
+- **끝난 작업 유지:** 이전에는 FINISHED/FAILED/CANCELED 작업이 다음 샘플에서 바로 사라져서, 금방 실패한 작업의 stderr 를 볼 수 없었고, 출력 콘솔을 보는 중에 작업이 끝나면 목록 화면으로 돌아갔습니다. 이제 최근 끝난 작업 4개(`KEEP_DONE`)와 지금 상세 화면에 열려 있는 작업은 계속 표시됩니다(멈춘 물고기로 그려짐).
+- **상세 화면:** `Job #N 상태 priority P` 뒤에 `exit N` 또는 `signal N`, 그 아래 `Run/Wait/Paused` 시간, `Time 시작 -> 종료`, 로그 파일 위치(`Log run-.../job-N.*`)를 표시합니다. 출력 콘솔은 한 줄 아래(10행)부터 시작합니다. 프로세스 상태 설명은 PID 줄로 합쳤습니다.
+- **이벤트 로그:** 시작할 때 `Job logs: <경로>` 를 보여 주고, 종료 이벤트에 `(exit N)` / `(signal N)` 을 붙입니다.
+- `tests/mock_backend.c` 에 `scheduler_get_job_times`, `scheduler_set_log_dir`, `scheduler_get_log_dir` 픽스처를 추가해 `make test-ui` 가 계속 빌드됩니다.
+- `.gitignore` 에 `/logs/` 를 추가했습니다.
+
+### 함수 사용법
 
 ```c
 JobInfo jobs[64];
