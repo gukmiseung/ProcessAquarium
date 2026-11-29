@@ -355,6 +355,58 @@ static const char *process_state(char state)
     default: return "other";
     }
 }
+/* Render new records once; copy the visible columns when the viewport changes. */
+enum { CONSOLE_ROWS=256, CONSOLE_COLS=PA_LOG_TEXT_MAX+4 };
+static struct {
+    WINDOW *pad;
+    int job, next, count;
+    uint64_t last;
+} console;
+
+static void draw_output(int job,int x,int width,int height)
+{
+    static OutputLog batch[CONSOLE_ROWS];
+    if (!console.pad) console.pad=newpad(CONSOLE_ROWS,CONSOLE_COLS);
+    if (!console.pad) {
+        label(8,x,"Output buffer unavailable",width);
+        return;
+    }
+    if (console.job!=job) {
+        console.job=job;
+        console.next=console.count=0;
+        console.last=0;
+    }
+    int n=output_get_log(job,batch,CONSOLE_ROWS);
+    if (n<0) {
+        label(8,x,"Output unavailable",width);
+        return;
+    }
+    for (int i=0;i<n;++i) {
+        const OutputLog *rec=&batch[i];
+        if (rec->sequence<=console.last) continue;
+        int row=console.next;
+        wmove(console.pad,row,0);
+        wclrtoeol(console.pad);
+        int err=rec->stream==OUTPUT_STDERR;
+        wattrset(console.pad,ink(err ? ALERT : LIVE) | A_BOLD);
+        waddstr(console.pad,err ? "ERR " : "OUT ");
+        wattrset(console.pad,A_NORMAL);
+        for (size_t j=0;j<sizeof(rec->text)-1 && rec->text[j];++j) {
+            unsigned char c=(unsigned char)rec->text[j];
+            waddch(console.pad,c>=32 && c<127 ? c : ' ');
+        }
+        console.last=rec->sequence;
+        console.next=(row+1)%CONSOLE_ROWS;
+        if (console.count<CONSOLE_ROWS) ++console.count;
+    }
+    int visible=console.count<height ? console.count : height;
+    if (!visible) label(8,x,"Waiting for output...",width);
+    int cols=width<CONSOLE_COLS ? width : CONSOLE_COLS;
+    for (int i=0;i<visible;++i) {
+        int row=(console.next-visible+i+CONSOLE_ROWS)%CONSOLE_ROWS;
+        copywin(console.pad,stdscr,row,0,8+i,x,8+i,x+cols-1,0);
+    }
+}
 static void details(const Entry *e,int bottom,int split)
 {
     int x=split+2, width=COLS-x-1;
@@ -380,17 +432,7 @@ static void details(const Entry *e,int bottom,int split)
     }
     snprintf(line,sizeof(line),"Job #%d  %s  priority %d",e->j.job_id,status(e->j.status),e->j.priority);
     label(6,x,line,width);
-    OutputLog lines[32];
-    int cap=bottom-9;
-    if (cap>32) cap=32;
-    int n=output_get_log(e->j.job_id,lines,cap);
-    if (n<=0) label(8,x,n<0 ? "Output unavailable" : "Waiting for output...",width);
-    for (int i=0; i<n; ++i) {
-        attrset(ink(lines[i].stream==OUTPUT_STDERR ? ALERT : LIVE) | A_BOLD);
-        mvaddstr(8+i,x,lines[i].stream==OUTPUT_STDERR ? "ERR" : "OUT");
-        attrset(A_NORMAL);
-        label(8+i,x+4,lines[i].text,width-4);
-    }
+    draw_output(e->j.job_id,x,width,bottom-9);
 }
 static int submit(char *input,int priority)
 {
@@ -554,6 +596,8 @@ int ui_run(void)
             next=0;
         }
     }
+    if (console.pad) delwin(console.pad);
+    memset(&console,0,sizeof(console));
     free(events);
     events=NULL;
     event_count=event_capacity=0;
