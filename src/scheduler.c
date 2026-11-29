@@ -13,6 +13,11 @@
  *     -> output poll 스레드가 poll 로 감지 -> on_child_event() 가 cond_signal
  *   (시그널 핸들러에서는 pthread 함수를 쓸 수 없으므로 self-pipe 방식을 사용)
  *
+ * 작업 이력/시간
+ *   상태가 바뀌는 곳은 모두 set_status_locked() 한 곳을 거친다. 여기서 시작/종료 시각을
+ *   기록하고, 파일 로그가 켜져 있으면 history.log 에 쓸 한 줄을 만들어 큐에 넣는다
+ *   (실제 파일 쓰기는 output.c 의 file writer 스레드가 하므로 잠금 안에서 디스크 I/O 없음).
+ *
  * PID 재사용 방지 원칙
  *   kill() 과 waitpid() 는 항상 sched_lock 을 잡은 상태에서만 호출한다.
  *   자식은 waitpid 로 회수되기 전까지(좀비 상태 포함) PID 가 재사용되지 않으므로,
@@ -22,6 +27,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -47,6 +53,10 @@ typedef struct {
     int exec_errno;             /* exec 실패 시 errno, 성공이면 0 */
     struct timespec kill_deadline; /* 이 시각까지 안 죽으면 SIGKILL */
     int killed;                 /* SIGKILL 을 이미 보냈는지 */
+    /* 시간 기록: *_rt 는 표시용 실제 시각, *_mono 는 경과 시간 계산용 */
+    struct timespec submit_rt, start_rt, end_rt;
+    struct timespec submit_mono, start_mono, end_mono, pause_mono;
+    double paused_total;        /* 지금까지 일시정지 상태였던 총 시간(초) */
 } Job;
 
 static pthread_mutex_t sched_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -59,6 +69,9 @@ static size_t max_slots;        /* 동시 실행 가능 작업 수 */
 static Job **jobs;              /* job_id = index + 1, 이력도 계속 보관 */
 static size_t job_count, job_alloc;
 static struct sigaction old_sigchld;
+static char log_base[PATH_MAX] = SCHEDULER_DEFAULT_LOG_DIR; /* "" 이면 파일 로그 끔 */
+static char run_dir[PATH_MAX];  /* 이번 실행의 로그 디렉터리, 실패/꺼짐이면 "" */
+static int run_dir_errno;       /* 로그 디렉터리를 만들지 못한 이유 */
 
 /* ---------- 작은 보조 함수들 ---------- */
 
@@ -80,6 +93,23 @@ static int ts_before(const struct timespec *a, const struct timespec *b)
     return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
 }
 
+static double mono_diff(const struct timespec *from, const struct timespec *to)
+{
+    return (double)(to->tv_sec - from->tv_sec) + (double)(to->tv_nsec - from->tv_nsec) / 1e9;
+}
+
+static int is_set(const struct timespec *t)
+{
+    return t->tv_sec != 0 || t->tv_nsec != 0;
+}
+
+static const char *status_name(JobStatus s)
+{
+    static const char *const names[] = {"QUEUED", "RUNNING", "PAUSED", "STOPPING",
+                                        "FINISHED", "FAILED", "CANCELED"};
+    return (s >= JOB_QUEUED && s <= JOB_CANCELED) ? names[s] : "UNKNOWN";
+}
+
 static Job *find_job_locked(int job_id)
 {
     if (job_id <= 0 || (size_t)job_id > job_count) return NULL;
@@ -99,6 +129,105 @@ static size_t active_count_locked(void)
     for (size_t i = 0; i < job_count; ++i)
         if (is_active(jobs[i])) ++n;
     return n;
+}
+
+static int is_terminal(JobStatus s)
+{
+    return s == JOB_FINISHED || s == JOB_FAILED || s == JOB_CANCELED;
+}
+
+/* 작업의 시간 정보를 계산한다 (sched_lock 필요). 진행 중이면 "지금"까지로 계산. */
+static void compute_times_locked(const Job *j, JobTimes *t)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    t->submit_time = j->submit_rt;
+    t->start_time = j->start_rt;
+    t->end_time = j->end_rt;
+    const struct timespec *end = is_set(&j->end_mono) ? &j->end_mono : &now;
+    if (is_set(&j->start_mono)) {
+        t->wait_seconds = mono_diff(&j->submit_mono, &j->start_mono);
+        t->run_seconds = mono_diff(&j->start_mono, end);
+    } else {
+        t->wait_seconds = mono_diff(&j->submit_mono, end);
+        t->run_seconds = 0;
+    }
+    t->paused_seconds = j->paused_total;
+    if (j->info.status == JOB_PAUSED)   /* 지금도 정지 중이면 진행 중인 구간 포함 */
+        t->paused_seconds += mono_diff(&j->pause_mono, &now);
+}
+
+/* history.log 에 한 줄 기록 (큐에 넣기만 함). 예:
+ * 2026-11-29 16:20:01.123 job=3 event=END status=FINISHED pid=1234 exit=0 signal=0 wait=0.002s run=1.234s paused=0.000s */
+static void log_event_locked(const Job *j, const char *event)
+{
+    if (!output_file_logging_enabled()) return;
+    char line[PA_COMMAND_MAX + 256], when[32];
+    struct timespec now;
+    struct tm tm;
+    clock_gettime(CLOCK_REALTIME, &now);
+    localtime_r(&now.tv_sec, &tm);
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm);
+
+    int n = snprintf(line, sizeof(line), "%s.%03ld job=%d event=%s status=%s pid=%d",
+                     when, now.tv_nsec / 1000000, j->info.job_id, event,
+                     status_name(j->info.status), (int)j->info.pid);
+    if (n < 0 || (size_t)n >= sizeof(line)) return;
+    size_t len = (size_t)n;
+    if (!strcmp(event, "SUBMIT")) {
+        n = snprintf(line + len, sizeof(line) - len, " priority=%d cmd=%s",
+                     j->info.priority, j->info.command);
+    } else if (!strcmp(event, "START")) {
+        JobTimes t;
+        compute_times_locked(j, &t);
+        n = snprintf(line + len, sizeof(line) - len, " wait=%.3fs", t.wait_seconds);
+    } else if (!strcmp(event, "END")) {
+        JobTimes t;
+        compute_times_locked(j, &t);
+        n = snprintf(line + len, sizeof(line) - len,
+                     " exit=%d signal=%d wait=%.3fs run=%.3fs paused=%.3fs",
+                     j->info.exit_code, j->info.term_signal,
+                     t.wait_seconds, t.run_seconds, t.paused_seconds);
+    } else {
+        n = 0;
+    }
+    if (n > 0) len += (size_t)n;
+    if (len > sizeof(line) - 2) len = sizeof(line) - 2;   /* 잘렸으면 개행 자리 확보 */
+    line[len++] = '\n';
+    line[len] = '\0';
+    output_log_event(line);
+}
+
+/* 모든 상태 변경은 이 함수를 거친다: 시간 기록 + 이력 이벤트. (sched_lock 필요) */
+static void set_status_locked(Job *j, JobStatus s)
+{
+    JobStatus old = j->info.status;
+    if (old == s) return;
+    struct timespec mono, rt;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    clock_gettime(CLOCK_REALTIME, &rt);
+
+    if (old == JOB_QUEUED && s != JOB_QUEUED && !is_terminal(s)) {
+        j->start_mono = mono;           /* 실제 실행 시작 */
+        j->start_rt = rt;
+    }
+    if (old == JOB_PAUSED)              /* 정지 구간 종료 */
+        j->paused_total += mono_diff(&j->pause_mono, &mono);
+    if (s == JOB_PAUSED)
+        j->pause_mono = mono;
+    if (is_terminal(s)) {
+        j->end_mono = mono;
+        j->end_rt = rt;
+    }
+    j->info.status = s;
+
+    const char *ev;
+    if (is_terminal(s)) ev = "END";
+    else if (s == JOB_RUNNING) ev = (old == JOB_PAUSED) ? "RESUME" : "START";
+    else if (s == JOB_PAUSED) ev = "PAUSE";
+    else if (s == JOB_STOPPING) ev = "STOP";
+    else ev = "STATE";
+    log_event_locked(j, ev);
 }
 
 static void free_argv(char **argv)
@@ -252,8 +381,8 @@ static void mark_launch_failed_locked(Job *j, int err)
     snprintf(msg, sizeof(msg), "[aquarium] failed to start: %s",
              strerror_r(err, ebuf, sizeof(ebuf)));
     output_add_message(j->info.job_id, msg);
-    j->info.status = JOB_FAILED;
     j->info.exit_code = 127;
+    set_status_locked(j, JOB_FAILED);
     release_exec_data(j);
 }
 
@@ -304,11 +433,12 @@ static void launch_job_locked(Job *j)
     close(ep[0]);
 
     j->info.pid = pid;
-    j->info.status = JOB_RUNNING;
+    set_status_locked(j, JOB_RUNNING);
     if (n == (ssize_t)sizeof(child_errno)) {
         /* 자식은 곧 _exit(127) 한다. 회수는 일반 경로(reap)에서 처리한다. */
         char msg[160], ebuf[96];
         j->exec_errno = child_errno;
+        log_event_locked(j, "EXEC_FAILED");
         snprintf(msg, sizeof(msg), "[aquarium] exec failed: %s",
                  strerror_r(child_errno, ebuf, sizeof(ebuf)));
         output_add_message(j->info.job_id, msg);
@@ -337,11 +467,11 @@ static Job *pick_next_locked(void)
 static void apply_wait_status_locked(Job *j, int st)
 {
     if (WIFSTOPPED(st)) {                   /* SIGSTOP 등으로 실제로 멈춤 */
-        if (j->info.status == JOB_RUNNING) j->info.status = JOB_PAUSED;
+        if (j->info.status == JOB_RUNNING) set_status_locked(j, JOB_PAUSED);
         return;
     }
     if (WIFCONTINUED(st)) {                 /* SIGCONT 로 실제로 재개 */
-        if (j->info.status == JOB_PAUSED) j->info.status = JOB_RUNNING;
+        if (j->info.status == JOB_PAUSED) set_status_locked(j, JOB_RUNNING);
         return;
     }
     /* 여기부터는 종료: PID 는 기록용으로 남기지만 더 이상 시그널을 보내지 않는다 */
@@ -353,15 +483,23 @@ static void apply_wait_status_locked(Job *j, int st)
         j->info.term_signal = WTERMSIG(st);
     }
     if (j->stop_requested)
-        j->info.status = JOB_CANCELED;      /* 사용자가 중지한 작업 */
+        set_status_locked(j, JOB_CANCELED);     /* 사용자가 중지한 작업 */
     else if (j->exec_errno || j->info.term_signal || j->info.exit_code != 0)
-        j->info.status = JOB_FAILED;        /* 실행 실패, 비정상 종료 코드, 시그널 종료 */
+        set_status_locked(j, JOB_FAILED);       /* 실행 실패, 비정상 종료 코드, 시그널 종료 */
     else
-        j->info.status = JOB_FINISHED;      /* exit(0) */
+        set_status_locked(j, JOB_FINISHED);     /* exit(0) */
 }
 
-/* 실행 중인 우리 자식들만 WNOHANG 으로 확인한다 (waitpid(-1) 은 쓰지 않음:
- * 다른 모듈의 자식을 가로채지 않기 위해). */
+/*
+ * 실행 중인 우리 자식들만 PID 를 지정해 확인한다 (waitpid(-1) 은 쓰지 않음:
+ * 다른 모듈의 자식을 가로채지 않기 위해).
+ *
+ * 프로세스 그룹 정리: 사용자가 중지한 작업의 리더가 죽었어도 같은 그룹의 손자
+ * 프로세스가 SIGTERM 을 무시하고 남아 있을 수 있다. 리더를 회수해 버리면 그 PID(=그룹 ID)가
+ * 재사용될 수 있어 그룹 시그널이 위험해지므로, waitid(WNOWAIT) 로 "종료는 확인하되
+ * 좀비 상태로 남겨 둔" 채 그룹 전체에 SIGKILL 을 보낸 다음 회수한다.
+ * 좀비 리더가 PID 를 붙잡고 있는 동안에는 그 그룹 ID 가 다른 프로세스에 쓰이지 않는다.
+ */
 static void reap_children_locked(void)
 {
     for (size_t i = 0; i < job_count; ++i) {
@@ -369,16 +507,37 @@ static void reap_children_locked(void)
         if (!is_active(j)) continue;
         for (;;) {
             int st;
-            pid_t r = waitpid(j->info.pid, &st, WNOHANG | WUNTRACED | WCONTINUED);
-            if (r == 0) break;              /* 변화 없음 */
-            if (r < 0) {
+            siginfo_t si;
+            memset(&si, 0, sizeof(si));
+            /* 1) 종료했는지 회수하지 않고 확인 */
+            if (waitid(P_PID, (id_t)j->info.pid, &si, WEXITED | WNOHANG | WNOWAIT) < 0 &&
+                errno == EINTR)
+                continue;
+            if (si.si_pid == j->info.pid) {
+                if (j->stop_requested)
+                    kill(-j->info.pid, SIGKILL);  /* 남은 그룹 구성원 정리 (리더는 좀비) */
+                pid_t r;
+                do {
+                    r = waitpid(j->info.pid, &st, 0);   /* 이미 종료했으므로 바로 반환 */
+                } while (r < 0 && errno == EINTR);
+                if (r == j->info.pid) {
+                    apply_wait_status_locked(j, st);
+                    break;
+                }
+            } else {
+                /* 2) 종료가 아니면 정지/재개 상태 변화만 확인 */
+                pid_t r = waitpid(j->info.pid, &st, WNOHANG | WUNTRACED | WCONTINUED);
+                if (r == 0) break;          /* 변화 없음 */
+                if (r == j->info.pid) {
+                    apply_wait_status_locked(j, st);
+                    if (!is_active(j)) break;
+                    continue;
+                }
                 if (errno == EINTR) continue;
-                /* ECHILD: 누군가 이미 회수함 (정상 경로에서는 발생하지 않음) */
-                j->info.status = j->stop_requested ? JOB_CANCELED : JOB_FAILED;
-                break;
             }
-            apply_wait_status_locked(j, st);
-            if (!is_active(j)) break;       /* 종료됨 */
+            /* ECHILD: 누군가 이미 회수함 (정상 경로에서는 발생하지 않음) */
+            set_status_locked(j, j->stop_requested ? JOB_CANCELED : JOB_FAILED);
+            break;
         }
     }
 }
@@ -393,8 +552,9 @@ static int escalate_kills_locked(struct timespec *next)
         Job *j = jobs[i];
         if (j->info.status != JOB_STOPPING || j->killed) continue;
         if (!ts_before(&now, &j->kill_deadline)) {
-            signal_job_locked(j, SIGKILL);
+            signal_job_locked(j, SIGKILL);  /* 유예 시간 초과: 강제 종료 */
             j->killed = 1;
+            log_event_locked(j, "KILL");
         } else if (!have || ts_before(&j->kill_deadline, next)) {
             *next = j->kill_deadline;
             have = 1;
@@ -411,7 +571,7 @@ static int request_terminate_locked(Job *j, long grace_ms)
     if (rc < 0) return rc;
     signal_job_locked(j, SIGCONT);
     j->stop_requested = 1;
-    j->info.status = JOB_STOPPING;
+    set_status_locked(j, JOB_STOPPING);
     j->kill_deadline = deadline_after_ms(grace_ms);
     return 0;
 }
@@ -472,6 +632,43 @@ static void sigchld_handler(int sig)
     errno = saved;
 }
 
+/* mkdir: 이미 있으면 성공으로 본다 */
+static int make_dir(const char *path)
+{
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
+    return -errno;
+}
+
+/* <log_base>/run-YYYYMMDD-HHMMSS-<pid>[-n]/ 를 만든다. 실패하면 run_dir 은 "" */
+static void prepare_run_dir(void)
+{
+    run_dir[0] = '\0';
+    run_dir_errno = ENOENT;
+    if (!log_base[0]) return;               /* 사용자가 파일 로그를 끔 */
+
+    int rc = make_dir(log_base);
+    if (rc < 0) { run_dir_errno = -rc; return; }
+
+    char stamp[32];
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
+    for (int n = 0; n < 100; ++n) {         /* 같은 초에 재시작하면 -1, -2 ... 를 붙임 */
+        char path[PATH_MAX];
+        int len = n ? snprintf(path, sizeof(path), "%s/run-%s-%d-%d", log_base, stamp, (int)getpid(), n)
+                    : snprintf(path, sizeof(path), "%s/run-%s-%d", log_base, stamp, (int)getpid());
+        if (len < 0 || (size_t)len >= sizeof(path)) { run_dir_errno = ENAMETOOLONG; return; }
+        if (mkdir(path, 0755) == 0) {       /* 새로 만든 경우만 사용 (이전 실행 덮어쓰기 방지) */
+            memcpy(run_dir, path, (size_t)len + 1);
+            run_dir_errno = 0;
+            return;
+        }
+        if (errno != EEXIST) { run_dir_errno = errno; return; }
+    }
+    run_dir_errno = EEXIST;
+}
+
 /* ---------- 공개 인터페이스 ---------- */
 
 int scheduler_start(size_t max_running)
@@ -492,7 +689,14 @@ int scheduler_start(size_t max_running)
     pthread_cond_init(&sched_cond, &ca);
     pthread_condattr_destroy(&ca);
 
-    int rc = output_start(on_child_event);
+    /* 파일 로그 디렉터리 준비 (mkdir 은 시작할 때 한 번만, 실패해도 스케줄러는 동작) */
+    prepare_run_dir();
+    int rc = output_start(on_child_event, run_dir[0] ? run_dir : NULL);
+    if (rc < 0 && run_dir[0]) {         /* writer 스레드 문제라면 파일 로그 없이 재시도 */
+        run_dir_errno = -rc;
+        run_dir[0] = '\0';
+        rc = output_start(on_child_event, NULL);
+    }
     if (rc < 0) {
         pthread_cond_destroy(&sched_cond);
         pthread_mutex_unlock(&sched_lock);
@@ -543,7 +747,7 @@ void scheduler_stop(void)
     for (size_t i = 0; i < job_count; ++i) {
         Job *j = jobs[i];
         if (j->info.status == JOB_QUEUED) {
-            j->info.status = JOB_CANCELED;
+            set_status_locked(j, JOB_CANCELED);
             release_exec_data(j);
         } else if (j->info.status == JOB_RUNNING || j->info.status == JOB_PAUSED) {
             request_terminate_locked(j, SCHEDULER_SHUTDOWN_GRACE_MS);
@@ -611,6 +815,8 @@ int scheduler_add_job(const char *const argv[], int priority)
     j->info.priority = priority;
     j->info.status = JOB_QUEUED;
     j->info.exit_code = -1;
+    clock_gettime(CLOCK_REALTIME, &j->submit_rt);      /* 등록 시각 */
+    clock_gettime(CLOCK_MONOTONIC, &j->submit_mono);
     j->info.term_signal = 0;
     build_command_string(j->info.command, sizeof(j->info.command), copy);
 
@@ -641,6 +847,7 @@ int scheduler_add_job(const char *const argv[], int priority)
         return rc;
     }
     jobs[job_count++] = j;
+    log_event_locked(j, "SUBMIT");
     pthread_cond_signal(&sched_cond);
     pthread_mutex_unlock(&sched_lock);
     return j->info.job_id;
@@ -656,7 +863,7 @@ int scheduler_pause_job(int job_id)
     else if (j->info.status != JOB_RUNNING)
         rc = -EINVAL;                    /* 실행 중인 작업만 일시정지 가능 */
     else if ((rc = signal_job_locked(j, SIGSTOP)) == 0)
-        j->info.status = JOB_PAUSED;     /* 실제 정지는 waitpid(WUNTRACED) 로도 확인됨 */
+        set_status_locked(j, JOB_PAUSED);  /* 실제 정지는 waitpid(WUNTRACED) 로도 확인됨 */
     pthread_mutex_unlock(&sched_lock);
     return rc;
 }
@@ -671,7 +878,7 @@ int scheduler_resume_job(int job_id)
     else if (j->info.status != JOB_PAUSED)
         rc = -EINVAL;
     else if ((rc = signal_job_locked(j, SIGCONT)) == 0)
-        j->info.status = JOB_RUNNING;
+        set_status_locked(j, JOB_RUNNING);
     pthread_mutex_unlock(&sched_lock);
     return rc;
 }
@@ -685,7 +892,7 @@ int scheduler_stop_job(int job_id)
         rc = -ENOENT;
     } else if (j->info.status == JOB_QUEUED) {
         /* 대기 중 작업 취소: 프로세스가 없으므로 상태만 바꾼다 */
-        j->info.status = JOB_CANCELED;
+        set_status_locked(j, JOB_CANCELED);
         release_exec_data(j);
     } else if (j->info.status == JOB_RUNNING || j->info.status == JOB_PAUSED) {
         rc = request_terminate_locked(j, SCHEDULER_STOP_GRACE_MS);
@@ -693,7 +900,10 @@ int scheduler_stop_job(int job_id)
         /* 이미 종료 요청 중인데 한 번 더 요청하면 즉시 강제 종료 */
         if (!j->killed) {
             rc = signal_job_locked(j, SIGKILL);
-            if (rc == 0) j->killed = 1;
+            if (rc == 0) {
+                j->killed = 1;
+                log_event_locked(j, "KILL");
+            }
         }
     } else {
         rc = -EINVAL;                    /* 이미 끝난 작업 */
@@ -715,4 +925,48 @@ int scheduler_get_jobs(JobInfo *list, size_t cap)
         list[i] = jobs[first + i]->info;
     pthread_mutex_unlock(&sched_lock);
     return (int)n;
+}
+
+int scheduler_get_job_times(int job_id, JobTimes *out)
+{
+    if (!out) return -EINVAL;
+    pthread_mutex_lock(&sched_lock);
+    Job *j = started ? find_job_locked(job_id) : NULL;
+    if (j) compute_times_locked(j, out);
+    pthread_mutex_unlock(&sched_lock);
+    return j ? 0 : -ENOENT;
+}
+
+int scheduler_set_log_dir(const char *dir)
+{
+    if (dir && (!dir[0] || strlen(dir) >= sizeof(log_base) - 64))
+        return dir[0] ? -ENAMETOOLONG : -EINVAL;
+    pthread_mutex_lock(&sched_lock);
+    int rc = 0;
+    if (started)
+        rc = -EBUSY;                         /* 실행 중에는 바꿀 수 없음 */
+    else if (dir)
+        strcpy(log_base, dir);
+    else
+        log_base[0] = '\0';                  /* NULL: 파일 로그 끔 */
+    pthread_mutex_unlock(&sched_lock);
+    return rc;
+}
+
+int scheduler_get_log_dir(char *buf, size_t cap)
+{
+    if (!buf || cap == 0) return -EINVAL;
+    pthread_mutex_lock(&sched_lock);
+    int rc;
+    size_t len = strlen(run_dir);
+    if (!started || len == 0)
+        rc = -ENOENT;
+    else if (len + 1 > cap)
+        rc = -ERANGE;
+    else {
+        memcpy(buf, run_dir, len + 1);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&sched_lock);
+    return rc;
 }
