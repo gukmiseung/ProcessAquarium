@@ -33,7 +33,7 @@ static int done(JobStatus s)
 {
     return s==JOB_FINISHED || s==JOB_FAILED || s==JOB_CANCELED;
 }
-typedef struct { int x, width, name_x, name_y, name_width; int body_width; } FishHit;
+typedef struct { int x, body_width; } FishHit;
 static FishHit hits[2 * CAP];
 static const char *status(JobStatus s)
 {
@@ -141,7 +141,8 @@ static int sample(View *v, const View *old)
         else if (job < nj)
             log_event("Job #%d %s", jobs[job].job_id, status(jobs[job].status));
         else
-            log_event("Left snapshot: %.64s", previous->j.job_id ? previous->j.command : previous->p.name);
+            log_event("No longer observed: %.64s (PID %d)", previous->j.job_id ? previous->j.command : previous->p.name,
+                      previous->j.job_id ? previous->j.pid : previous->p.pid);
     }
     return 0;
 }
@@ -152,6 +153,7 @@ static void label(int y,int x,const char *s,int limit)
         mvaddch(y,x+i,(unsigned char)s[i]>=32 && (unsigned char)s[i]<127 ? s[i] : ' ');
 }
 enum { WATER=1, JOBS, JOURNAL, LIVE, ALERT, JOB_FRAME, RESTING };
+enum { LOG_PREVIEW_ROWS=6 };
 static int palette;
 
 static int ink(int pair)
@@ -162,15 +164,15 @@ static int ink(int pair)
 static void init_palette(void)
 {
     if (!has_colors() || start_color()==ERR || COLOR_PAIRS<=RESTING) return;
-    const short colors[]={COLOR_CYAN,COLOR_MAGENTA,COLOR_YELLOW,COLOR_GREEN,COLOR_RED};
+    /* Cyan, orchid, lemon, spring green, coral, lavender, sky blue. */
+    const short vivid[]={51,207,227,48,203,219,75};
+    const short base[]={COLOR_CYAN,COLOR_MAGENTA,COLOR_YELLOW,COLOR_GREEN,
+                        COLOR_RED,COLOR_MAGENTA,COLOR_BLUE};
     short background=use_default_colors()==OK ? -1 : COLOR_BLACK;
-    for (int i=WATER; i<=ALERT; ++i)
-        if (init_pair(i,colors[i-1],background)==ERR) return;
-    /* Lavender on xterm; bright magenta on 16-color terminals. */
-    short border=COLORS>=256 ? 183 : COLORS>=16 ? COLOR_MAGENTA+8 : COLOR_MAGENTA;
-    if (init_pair(JOB_FRAME,border,background)==ERR) return;
-    short blue=COLORS>=256 ? 75 : COLORS>=16 ? COLOR_BLUE+8 : COLOR_BLUE;
-    if (init_pair(RESTING,blue,background)==ERR) return;
+    for (int i=WATER; i<=RESTING; ++i) {
+        short fg=COLORS>=256 ? vivid[i-1] : base[i-1]+(COLORS>=16 ? 8 : 0);
+        if (init_pair(i,fg,background)==ERR) return;
+    }
     palette=1;
 }
 
@@ -192,16 +194,21 @@ static void panel(int top,int left,int base,int right,const char *title,int colo
 
 static void fish_legend(void)
 {
-    static const struct { int pair; const char *label; } keys[] = {
-        {LIVE, "Green: run"}, {RESTING, "Blue: sleep/other"},
-        {JOURNAL, "Yellow: queue"}, {ALERT, "Red: T/Z"},
-        {JOBS, "Purple: reparent"}
+    static const struct { int pair; const char *label, *compact; } keys[] = {
+        {LIVE, "Green: run", "Run"}, {RESTING, "Blue: sleep/other", "Sleep/other"},
+        {JOURNAL, "Yellow: queue", "Queue"},
+        {ALERT, "Red: stopped or zombie", "Red: stopped or zombie"},
+        {JOBS, "Purple: parent changed", "Purple: parent changed"}
     };
+    int needed=1;
+    for (size_t i=0;i<sizeof(keys)/sizeof(keys[0]);++i)
+        needed+=(int)strlen(keys[i].label)+2;
     int x=1;
     for (size_t i=0; i<sizeof(keys)/sizeof(keys[0]); ++i) {
+        const char *text=needed>COLS ? keys[i].compact : keys[i].label;
         attrset(ink(keys[i].pair));
-        mvaddstr(1,x,keys[i].label);
-        x+=(int)strlen(keys[i].label)+2;
+        mvaddstr(1,x,text);
+        x+=(int)strlen(text)+2;
     }
     attrset(A_NORMAL);
 }
@@ -299,11 +306,7 @@ static void aquarium(const View *v,int first,int lanes,int split,int sel,double 
         if (nx<left) nx=left;
         if (nx>left+limit-shown) nx=left+limit-shown;
         int name_y=y+1;
-        hits[i].width=width;
-        hits[i].name_x=nx;
-        hits[i].name_y=name_y;
-        hits[i].name_width=shown;
-        attrset(sel==i ? A_NORMAL : A_DIM);
+        attrset(A_NORMAL);
         label(name_y,nx,name,shown);
         if (length>shown) mvaddstr(name_y,nx+shown-3,"...");
         attrset(ink(fish_ink(e)));
@@ -444,6 +447,7 @@ int ui_run(void)
     init_palette();
     cbreak(); noecho(); keypad(stdscr,TRUE); curs_set(0); timeout(80);
     mouseinterval(0); mousemask(BUTTON1_PRESSED,NULL);
+    int submitted_job=0;
     int log_focus=1, wide=0;
     size_t log_top=SIZE_MAX; /* Follow the newest event until the user scrolls. */
     int active=0,sel=0,mode=BROWSE,priority=1;
@@ -464,6 +468,15 @@ int ui_run(void)
             stale=sample(fresh,v)<0;
             if (!stale) {
                 int selected=sel<v->n ? find(fresh,v->items+sel) : -1;
+                if (submitted_job) {
+                    for (int i=0;i<fresh->n;++i) {
+                        if (fresh->items[i].j.job_id==submitted_job) {
+                            selected=i;
+                            break;
+                        }
+                    }
+                    submitted_job=0;
+                }
                 if (selected<0 && mode==DETAILS) {
                     mode=BROWSE;
                     if (!log_focus) wide=0;
@@ -482,7 +495,7 @@ int ui_run(void)
             if (getch()=='q') break;
             continue;
         }
-        int bottom=LINES-7, lanes=((bottom-5)/FISH_ROWS)*2,split=(COLS*69+50)/100;
+        int bottom=LINES-LOG_PREVIEW_ROWS-3, lanes=((bottom-5)/FISH_ROWS)*2,split=(COLS*69+50)/100;
         size_t page=(size_t)(LINES-3);
         size_t last=event_count>page ? event_count-page : 0;
         size_t top=log_top<last ? log_top : last;
@@ -529,7 +542,7 @@ int ui_run(void)
             if (mode==BROWSE) {
                 char pager[40];
                 int pages=(v->n+lanes-1)/lanes;
-                snprintf(pager,sizeof(pager)," < >  %d/%d ",pages ? first/lanes+1 : 0,pages);
+                snprintf(pager,sizeof(pager)," < %d / %d > ",pages ? first/lanes+1 : 0,pages);
                 attrset(ink(JOB_FRAME) | A_BOLD);
                 mvaddstr(bottom-1,COLS-2-(int)strlen(pager),pager);
                 attrset(A_NORMAL);
@@ -544,15 +557,15 @@ int ui_run(void)
             label(7,2,input+(len>room ? len-room : 0),COLS-4);
         }
         panel(bottom,0,LINES-2,COLS-1,history_error ? " Event Log | history storage full " : stale ? " Event Log | snapshot unavailable " : log_focus ? " Event Log [w] " : " Event Log [l] ",JOURNAL);
-        size_t tail=event_count>4 ? event_count-4 : 0;
+        size_t tail=event_count>LOG_PREVIEW_ROWS ? event_count-LOG_PREVIEW_ROWS : 0;
         for (size_t i=tail;i<event_count;++i)
             label(bottom+1+(int)(i-tail),2,events[i],COLS-4);
         if (mode==REGISTER)
             mvaddstr(LINES-1,0,"Type command | Tab priority | Enter submit | Esc cancel");
         else
-            mvaddnstr(LINES-1,0,COLS>=84 ?
-                      "Arrows/Enter view | a add job | p pause | r resume | k stop | l log w wide q quit" :
-                      "Arrows/Enter view  a add job  p pause  r resume  k stop  l log  w wide  q",COLS-1);
+            mvaddnstr(LINES-1,0,COLS>=88 ?
+                      "Arrows/Enter view | a add job | p pause | r resume | c cancel | l log w wide q quit" :
+                      "Enter view  a add job  p pause  r resume  c cancel  l log  w wide  q",COLS-1);
         refresh();
         int k=getch();
         if (mode==REGISTER) {
@@ -564,7 +577,7 @@ int ui_run(void)
                 strcpy(copy,input);
                 int id=submit(copy,priority);
                 if (id<0) log_event("Register: %s",strerror(-id));
-                else {log_event("Registered job #%d",id); mode=BROWSE; next=0;}
+                else {log_event("Registered job #%d",id); submitted_job=id; mode=BROWSE; next=0;}
             } else if ((k==KEY_BACKSPACE || k==127 || k==8) && len) input[len-1]=0;
             else if (k>=32 && k<127 && len+1<sizeof(input)) {input[len]=(char)k; input[len+1]=0;}
             continue;
@@ -576,48 +589,28 @@ int ui_run(void)
         if (k=='a') {mode=REGISTER; input[0]=0; priority=1;}
 
         if (v->n && k=='\t') sel=(sel+1)%v->n;
-        if (k==KEY_DOWN && sel+1<end) ++sel;
-        if (k==KEY_UP && sel>first) --sel;
+        if (k==KEY_DOWN && sel+1<v->n) ++sel;
+        if (k==KEY_UP && sel>0) --sel;
         if (k==KEY_RIGHT && end<v->n) sel=end;
         if (k==KEY_LEFT && first>0) sel=first-lanes;
         if (v->n && (k=='\n' || k==KEY_ENTER)) {mode=DETAILS; log_focus=0;}
         if (k==KEY_MOUSE) {
             MEVENT m;
             if (getmouse(&m)!=OK || !(m.bstate&BUTTON1_PRESSED)) continue;
-            if (m.y>=bottom && m.y<=LINES-2) { log_focus=1; continue; }
-            if (mode==DETAILS && m.x>=split && m.y>=2 && m.y<bottom) {
-                log_focus=0;
-                continue;
-            }
             int row=m.y-3;
-            if (row<0) continue;
-            int list=mode==BROWSE && m.x>=split+2 && m.x<COLS-1;
-            int i;
-            if (list) {
-                if (row>=lanes) continue;
-                i=first+row;
-            } else {
-                if (m.x<1 || m.x>=split-1 || row>=(lanes/2)*FISH_ROWS) continue;
-                i=first+2*(row/FISH_ROWS)+(m.x>=split/2);
-            }
+            if (m.x<1 || m.x>=split-1 || row<0 ||
+                row>=(lanes/2)*FISH_ROWS || row%FISH_ROWS!=0) continue;
+            int i=first+2*(row/FISH_ROWS)+(m.x>=split/2);
             if (i>=v->n) continue;
-            const FishHit *hit=&hits[i];
-            int col=m.x-hit->x, band=row%FISH_ROWS;
-            int body=!list && band==0 && col>=0 && col<hit->body_width;
-            int caption=m.y==hit->name_y && m.x>=hit->name_x &&
-                        m.x<hit->name_x+hit->name_width;
-            int sprite=m.y<hit->name_y && col>=0 && col<hit->width;
-            if (!list && !caption && !sprite) continue;
+            int col=m.x-hits[i].x;
+            if (col<0 || col>=hits[i].body_width) continue;
             sel=i;
             mode=DETAILS;
             log_focus=0;
-            const JobInfo *job=&v->items[i].j;
-            if (body && job->job_id && job->status==JOB_RUNNING) k='p';
-            else if (body && job->job_id && job->status==JOB_PAUSED) k='r';
         }
-        if (v->n && (k=='p' || k=='r' || k=='k')) {
+        if (v->n && (k=='p' || k=='r' || k=='c')) {
             int id=v->items[sel].j.job_id;
-            if (!id) {log_event("Observed process is read only"); continue;}
+            if (!id) {log_event("Observed: read only. Press a to add a job for p/r/c."); continue;}
             int rc=k=='p' ? scheduler_pause_job(id) : k=='r' ? scheduler_resume_job(id) : scheduler_stop_job(id);
             log_event("Job #%d: %s",id,rc<0 ? strerror(-rc) : "request accepted");
             next=0;
