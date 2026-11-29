@@ -5,7 +5,6 @@
 #include <ncurses.h>
 #include <ctype.h>
 #include <locale.h>
-#include <langinfo.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,14 +29,12 @@ typedef char Event[256];
 static Event *events;
 static size_t event_count, event_capacity;
 static int history_error;
-/* Finished jobs stay visible so their output and timing can still be opened. */
-enum { KEEP_DONE=4 };
-static int pinned_job;  /* job open in the detail view; kept even if older */
-static int cols_hit[2 * CAP], widths[2 * CAP];
 static int done(JobStatus s)
 {
     return s==JOB_FINISHED || s==JOB_FAILED || s==JOB_CANCELED;
 }
+typedef struct { int x, width, name_x, name_y, name_width; int body_width; } FishHit;
+static FishHit hits[2 * CAP];
 static const char *status(JobStatus s)
 {
     static const char *names[] = {"queued","running","paused","stopping","finished","failed","canceled"};
@@ -81,16 +78,10 @@ static int sample(View *v, const View *old)
     int nj = scheduler_get_jobs(jobs,CAP);
     if (np < 0 || nj < 0) return -1;
     int used[CAP] = {0};
-    int keep[CAP] = {0}, kept = 0;
-    for (int i=nj-1; i>=0; --i)  /* newest finished jobs first */
-        if (done(jobs[i].status) && (kept<KEEP_DONE || jobs[i].job_id==pinned_job)) {
-            keep[i]=1;
-            if (jobs[i].job_id!=pinned_job) ++kept;
-        }
     v->n = 0;
     for (int i=0; i<nj; ++i) {
         Entry e = {.j=jobs[i]};
-        if (done(e.j.status) && !keep[i])
+        if (done(e.j.status))
             continue;
         if (e.j.pid > 0 && (e.j.status == JOB_RUNNING || e.j.status == JOB_PAUSED || e.j.status == JOB_STOPPING))
             for (int k=0; k<np; ++k)
@@ -135,18 +126,19 @@ static int sample(View *v, const View *old)
             if (p->p.ppid!=e->p.ppid) log_event("PID %d parent %d -> %d",e->p.pid,p->p.ppid,e->p.ppid);
             if (p->p.state!=e->p.state) log_event("PID %d state %c -> %c",e->p.pid,p->p.state,e->p.state);
         }
-        if (p->j.status!=e->j.status) {
-            if (e->j.term_signal) log_event("Job #%d %s (signal %d)",e->j.job_id,status(e->j.status),e->j.term_signal);
-            else if (done(e->j.status) && e->j.exit_code>=0) log_event("Job #%d %s (exit %d)",e->j.job_id,status(e->j.status),e->j.exit_code);
-            else log_event("Job #%d %s",e->j.job_id,status(e->j.status));
-        }
+        if (p->j.status!=e->j.status)
+            log_event("Job #%d %s",e->j.job_id,status(e->j.status));
     }
     for (int i=0; i<old->n; ++i) {
         const Entry *previous = &old->items[i];
         if (find(v, previous) >= 0) continue;
         int job = 0;
         while (job < nj && jobs[job].job_id != previous->j.job_id) ++job;
-        if (job < nj)
+        if (job < nj && jobs[job].term_signal)
+            log_event("Job #%d %s (signal %d)",jobs[job].job_id,status(jobs[job].status),jobs[job].term_signal);
+        else if (job < nj && done(jobs[job].status) && jobs[job].exit_code>=0)
+            log_event("Job #%d %s (exit %d)",jobs[job].job_id,status(jobs[job].status),jobs[job].exit_code);
+        else if (job < nj)
             log_event("Job #%d %s", jobs[job].job_id, status(jobs[job].status));
         else
             log_event("Left snapshot: %.64s", previous->j.job_id ? previous->j.command : previous->p.name);
@@ -159,7 +151,7 @@ static void label(int y,int x,const char *s,int limit)
     for (int i=0; s[i] && i<limit; ++i)
         mvaddch(y,x+i,(unsigned char)s[i]>=32 && (unsigned char)s[i]<127 ? s[i] : ' ');
 }
-enum { WATER=1, JOBS, JOURNAL, LIVE, ALERT, JOB_FRAME };
+enum { WATER=1, JOBS, JOURNAL, LIVE, ALERT, JOB_FRAME, RESTING };
 static int palette;
 
 static int ink(int pair)
@@ -169,7 +161,7 @@ static int ink(int pair)
 
 static void init_palette(void)
 {
-    if (!has_colors() || start_color()==ERR || COLOR_PAIRS<=JOB_FRAME) return;
+    if (!has_colors() || start_color()==ERR || COLOR_PAIRS<=RESTING) return;
     const short colors[]={COLOR_CYAN,COLOR_MAGENTA,COLOR_YELLOW,COLOR_GREEN,COLOR_RED};
     short background=use_default_colors()==OK ? -1 : COLOR_BLACK;
     for (int i=WATER; i<=ALERT; ++i)
@@ -177,6 +169,8 @@ static void init_palette(void)
     /* Lavender on xterm; bright magenta on 16-color terminals. */
     short border=COLORS>=256 ? 183 : COLORS>=16 ? COLOR_MAGENTA+8 : COLOR_MAGENTA;
     if (init_pair(JOB_FRAME,border,background)==ERR) return;
+    short blue=COLORS>=256 ? 75 : COLORS>=16 ? COLOR_BLUE+8 : COLOR_BLUE;
+    if (init_pair(RESTING,blue,background)==ERR) return;
     palette=1;
 }
 
@@ -199,7 +193,7 @@ static void panel(int top,int left,int base,int right,const char *title,int colo
 static void fish_legend(void)
 {
     static const struct { int pair; const char *label; } keys[] = {
-        {LIVE, "Green: run"}, {WATER, "Cyan: sleep/other"},
+        {LIVE, "Green: run"}, {RESTING, "Blue: sleep/other"},
         {JOURNAL, "Yellow: queue"}, {ALERT, "Red: T/Z"},
         {JOBS, "Purple: reparent"}
     };
@@ -219,7 +213,7 @@ static int fish_ink(const Entry *e)
     if (e->j.job_id && e->j.status==JOB_QUEUED) return JOURNAL;
     if (e->adopted) return JOBS;
     if (e->p.state=='R' || (e->j.job_id && e->j.status==JOB_RUNNING)) return LIVE;
-    return WATER;
+    return RESTING;
 }
 static double seconds(void)
 {
@@ -260,51 +254,20 @@ static void seabed(int floor,int width,double elapsed)
     attrset(A_NORMAL);
 }
 
-/* Two pixel rows share each terminal cell. A hole near the nose is the eye. */
-static int pixel_fish(int y,int x,int family,int young,int right,int tail_folded)
-{
-    static const char *const art[3][2][4]={
-        { /* Long body, forked tail */
-            {"#.....##.....","##..######.#.","..###########","#....####...."},
-            {"#...#...","##.###.#","..######","#..###.."}
-        },
-        { /* Rounded body, fan tail */
-            {"....####..","#..####.#.","##########","#...####.."},
-            {"...##..","#.##.#.","#######","#..##.."}
-        },
-        { /* Tall dorsal fin, tapered belly */
-            {".....###...","#..#####.#.",".##########","#.....##..."},
-            {"....##..","#.###.#.",".#######","#...#..."}
-        }
-    };
-    static const char *const tile[]={" ","\u2580","\u2584","\u2588"};
-    const char *const *rows=art[family][young];
-    int width=(int)strlen(rows[0]);
-    for (int band=0;band<2;++band) {
-        for (int col=0;col<width;++col) {
-            int px=right ? col : width-1-col;
-            int top=rows[band*2][px]=='#';
-            int lower=rows[band*2+1][px]=='#';
-            if (tail_folded && px==0) {
-                top=(band==1);
-                lower=(band==0);
-            }
-            int mask=top+2*lower;
-            if (mask) mvaddstr(y+band,x+col,tile[mask]);
-        }
-    }
-    return width;
-}
-enum { FISH_ROWS=3 };
-static int name_y[2*CAP], name_x[2*CAP], name_width[2*CAP];
-static int utf8;
+/* Family, size, direction. Fry retain the same markings with a shorter body. */
+static const char *const fish_shape[3][2][2]={
+    {{"<o)))><","><(((o>"},{"<o)><","><(o>"}},
+    {{"<o===><","><===o>"},{"<o=><","><=o>"}},
+    {{"<o:::><","><:::o>"},{"<o:><","><:o>"}}
+};
+enum { FISH_ROWS=2 };
 static void aquarium(const View *v,int first,int lanes,int split,int sel,double elapsed)
 {
     int cell=split/2;
     for (int i=first; i<v->n && i<first+lanes; ++i) {
         const Entry *e=v->items+i;
         int slot=i-first, y=3+(slot/2)*FISH_ROWS;
-        int span=cell-19;
+        int span=cell-14;
         double speed=e->p.cpu_usage>100 ? 12 : 2+e->p.cpu_usage/10;
         int phase=((int)(elapsed*speed)+(i*11))%(2*span);
         int right=phase<span;
@@ -313,29 +276,21 @@ static void aquarium(const View *v,int first,int lanes,int split,int sel,double 
             offset=i%span;
         int x=2+(slot%2)*cell+offset;
         attrset(ink(fish_ink(e)) | (sel==i ? A_BOLD : A_NORMAL));
+        hits[i]=(FishHit){.x=x};
         int width;
         if (e->j.job_id && e->j.status==JOB_QUEUED) {
             mvaddstr(y,x,"(o)");
             width=3;
         } else {
-            if (utf8) {
-                int moving=e->p.state!='Z' && e->p.state!='T' &&
-                           (!e->j.job_id || e->j.status==JOB_RUNNING);
-                width=pixel_fish(y,x,e->species,e->child,right,
-                                 moving && ((int)(elapsed*3)+i)%2);
-            }
-            else {
-                const char *shape=e->child ? (right?"><>":"<><") : (right?"><((o>":"<o))><");
-                mvaddstr(y,x,shape);
-                width=(int)strlen(shape);
-            }
+            const char *shape=fish_shape[e->species][e->child][right];
+            mvaddstr(y,x,shape);
+            width=(int)strlen(shape);
+            hits[i].body_width=width;
             const char *mark=e->p.state=='Z' ? " Z" :
                 (e->p.state=='T' || (e->j.job_id && e->j.status==JOB_PAUSED)) ? " ||" : "";
             mvaddstr(y,x+width,mark);
             width+=(int)strlen(mark);
         }
-        cols_hit[i]=x;
-        widths[i]=width;
         const char *name=e->p.name[0] ? e->p.name : e->j.command;
         int left=1+(slot%2)*cell, limit=cell-2;
         int length=(int)strlen(name);
@@ -343,13 +298,14 @@ static void aquarium(const View *v,int first,int lanes,int split,int sel,double 
         int nx=x+(width-shown)/2;
         if (nx<left) nx=left;
         if (nx>left+limit-shown) nx=left+limit-shown;
-        name_x[i]=nx;
-        name_width[i]=shown;
-        int egg=e->j.job_id && e->j.status==JOB_QUEUED;
-        name_y[i]=y+(egg || !utf8 ? 1 : 2);
+        int name_y=y+1;
+        hits[i].width=width;
+        hits[i].name_x=nx;
+        hits[i].name_y=name_y;
+        hits[i].name_width=shown;
         attrset(sel==i ? A_NORMAL : A_DIM);
-        label(name_y[i],nx,name,shown);
-        if (length>shown) mvaddstr(name_y[i],nx+shown-3,"...");
+        label(name_y,nx,name,shown);
+        if (length>shown) mvaddstr(name_y,nx+shown-3,"...");
         attrset(ink(fish_ink(e)));
         y=3+slot;
         if (sel==i) attron(A_REVERSE);
@@ -484,7 +440,6 @@ static int submit(char *input,int priority)
 int ui_run(void)
 {
     setlocale(LC_CTYPE,"");
-    utf8=strcmp(nl_langinfo(CODESET),"UTF-8")==0;
     if (!initscr()) return -EIO;
     init_palette();
     cbreak(); noecho(); keypad(stdscr,TRUE); curs_set(0); timeout(80);
@@ -504,7 +459,6 @@ int ui_run(void)
     for (;;) {
         double now=seconds();
         View *v=&frames[active];
-        pinned_job=(mode==DETAILS && sel<v->n) ? v->items[sel].j.job_id : 0;
         if (now>=next) {
             View *fresh=&frames[1-active];
             stale=sample(fresh,v)<0;
@@ -559,6 +513,7 @@ int ui_run(void)
             continue;
         }
         int first=sel/lanes*lanes;
+        int end=first+lanes<v->n ? first+lanes : v->n;
         attrset(ink(WATER) | A_BOLD);
         mvaddstr(0,1,"PROCESS AQUARIUM");
         attrset(A_NORMAL);
@@ -571,6 +526,14 @@ int ui_run(void)
             panel(2,0,bottom-1,split-1," Aquarium ",WATER);
             panel(2,split,bottom-1,COLS-1,mode==DETAILS ?
                   (log_focus ? " Output Console " : " Output Console [w] ") : " Jobs / Processes ",JOB_FRAME);
+            if (mode==BROWSE) {
+                char pager[40];
+                int pages=(v->n+lanes-1)/lanes;
+                snprintf(pager,sizeof(pager)," < >  %d/%d ",pages ? first/lanes+1 : 0,pages);
+                attrset(ink(JOB_FRAME) | A_BOLD);
+                mvaddstr(bottom-1,COLS-2-(int)strlen(pager),pager);
+                attrset(A_NORMAL);
+            }
         }
         if (mode==REGISTER) {
             for (int y=2;y<bottom;++y) mvhline(y,0,' ',COLS);
@@ -584,7 +547,12 @@ int ui_run(void)
         size_t tail=event_count>4 ? event_count-4 : 0;
         for (size_t i=tail;i<event_count;++i)
             label(bottom+1+(int)(i-tail),2,events[i],COLS-4);
-        mvaddnstr(LINES-1,0,"Arrows select | Enter view | l log | w wide | a add | p/r/k control | q quit",COLS-1);
+        if (mode==REGISTER)
+            mvaddstr(LINES-1,0,"Type command | Tab priority | Enter submit | Esc cancel");
+        else
+            mvaddnstr(LINES-1,0,COLS>=84 ?
+                      "Arrows/Enter view | a add job | p pause | r resume | k stop | l log w wide q quit" :
+                      "Arrows/Enter view  a add job  p pause  r resume  k stop  l log  w wide  q",COLS-1);
         refresh();
         int k=getch();
         if (mode==REGISTER) {
@@ -607,8 +575,11 @@ int ui_run(void)
         if (k=='w') { wide=1; continue; }
         if (k=='a') {mode=REGISTER; input[0]=0; priority=1;}
 
-        if (v->n && (k==KEY_DOWN || k=='\t')) sel=(sel+1)%v->n;
-        if (v->n && k==KEY_UP) sel=(sel+v->n-1)%v->n;
+        if (v->n && k=='\t') sel=(sel+1)%v->n;
+        if (k==KEY_DOWN && sel+1<end) ++sel;
+        if (k==KEY_UP && sel>first) --sel;
+        if (k==KEY_RIGHT && end<v->n) sel=end;
+        if (k==KEY_LEFT && first>0) sel=first-lanes;
         if (v->n && (k=='\n' || k==KEY_ENTER)) {mode=DETAILS; log_focus=0;}
         if (k==KEY_MOUSE) {
             MEVENT m;
@@ -618,19 +589,31 @@ int ui_run(void)
                 log_focus=0;
                 continue;
             }
-            if (m.y>=3 && m.y<3+(lanes/2)*FISH_ROWS) {
-                int row=m.y-3;
-                int list=mode==BROWSE && m.x>=split+2 && m.x<COLS-1;
-                int i=list ? first+row : first+2*(row/FISH_ROWS)+(m.x>=split/2);
-                if (i>=v->n || i>=first+lanes) continue;
-                if (!list && m.y>name_y[i]) continue;
-                int caption=m.y==name_y[i];
-                int left=caption ? name_x[i] : cols_hit[i];
-                int width=caption ? name_width[i] : widths[i];
-                if (list || (m.x>=left && m.x<left+width)) {
-                    sel=i; mode=DETAILS; log_focus=0;
-                }
+            int row=m.y-3;
+            if (row<0) continue;
+            int list=mode==BROWSE && m.x>=split+2 && m.x<COLS-1;
+            int i;
+            if (list) {
+                if (row>=lanes) continue;
+                i=first+row;
+            } else {
+                if (m.x<1 || m.x>=split-1 || row>=(lanes/2)*FISH_ROWS) continue;
+                i=first+2*(row/FISH_ROWS)+(m.x>=split/2);
             }
+            if (i>=v->n) continue;
+            const FishHit *hit=&hits[i];
+            int col=m.x-hit->x, band=row%FISH_ROWS;
+            int body=!list && band==0 && col>=0 && col<hit->body_width;
+            int caption=m.y==hit->name_y && m.x>=hit->name_x &&
+                        m.x<hit->name_x+hit->name_width;
+            int sprite=m.y<hit->name_y && col>=0 && col<hit->width;
+            if (!list && !caption && !sprite) continue;
+            sel=i;
+            mode=DETAILS;
+            log_focus=0;
+            const JobInfo *job=&v->items[i].j;
+            if (body && job->job_id && job->status==JOB_RUNNING) k='p';
+            else if (body && job->job_id && job->status==JOB_PAUSED) k='r';
         }
         if (v->n && (k=='p' || k=='r' || k=='k')) {
             int id=v->items[sel].j.job_id;
@@ -642,7 +625,6 @@ int ui_run(void)
     }
     if (console.pad) delwin(console.pad);
     memset(&console,0,sizeof(console));
-    pinned_job=0;
     free(events);
     events=NULL;
     event_count=event_capacity=0;
