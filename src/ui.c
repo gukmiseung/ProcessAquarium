@@ -15,6 +15,7 @@
 
 #define CAP 256
 enum { BROWSE, DETAILS, REGISTER };
+enum { TREE_GUIDE_LIMIT=24 };
 typedef struct {
     ProcessInfo p;
     JobInfo j;
@@ -83,7 +84,9 @@ static void number_tree(View *v,int index,int depth,unsigned guides,int has_next
     e->tree_depth=depth;
     e->tree_guides=guides;
     e->tree_has_next=has_next;
-    unsigned child_guides=(guides<<1) | (unsigned)(depth>0 && has_next);
+    unsigned child_guides=guides;
+    if (has_next && depth>0 && depth<=TREE_GUIDE_LIMIT)
+        child_guides|=1u<<(depth-1);
     for (int child=first_child[index]; child>=0; child=next_sibling[child])
         number_tree(v,child,depth+1,child_guides,next_sibling[child]>=0,
                     first_child,next_sibling,order);
@@ -367,7 +370,7 @@ static int draw_pixel_fish(int y,int x,int right,char state,int small)
     return width;
 }
 
-static void draw_tree_entry(const Entry *e,int y,int x,int width)
+static void draw_tree_entry(const Entry *e,int y,int x,int width,int selected)
 {
     const char *name=e->j.job_id ? e->j.command : e->p.name;
     int pid=e->p.pid ? e->p.pid : e->j.pid;
@@ -386,27 +389,28 @@ static void draw_tree_entry(const Entry *e,int y,int x,int width)
         }
     }
     int suffix_width=(int)strlen(suffix);
-    int depth=e->tree_depth;
-    int max_depth=(width-suffix_width-4)/2;
+    /* Reserve a fixed label area so every row shares the same tree columns. */
+    int max_depth=(width-15)/2;
     if (max_depth<1) max_depth=1;
-    if (max_depth>8) max_depth=8;
-    if (depth>max_depth) {
-        mvaddch(y,x,'.');
-        ++x;
-        --width;
-        depth=max_depth;
-    }
-    for (int level=depth-2;level>=0;--level) {
+    if (max_depth>TREE_GUIDE_LIMIT) max_depth=TREE_GUIDE_LIMIT;
+    int clipped=e->tree_depth>max_depth;
+    int depth=clipped ? max_depth : e->tree_depth;
+    for (int level=0;level<depth-1;++level) {
         if (e->tree_guides & (1u<<level)) mvaddch(y,x,ACS_VLINE);
         x+=2;
         width-=2;
     }
     if (depth) {
-        mvaddch(y,x,e->tree_has_next ? ACS_LTEE : ACS_LLCORNER);
-        mvaddch(y,x+1,ACS_HLINE);
+        if (clipped) {
+            if (e->tree_guides & (1u<<(depth-1))) mvaddch(y,x,ACS_VLINE);
+        } else {
+            mvaddch(y,x,e->tree_has_next ? ACS_LTEE : ACS_LLCORNER);
+            mvaddch(y,x+1,ACS_HLINE);
+        }
         x+=2;
         width-=2;
     }
+    if (selected) attron(A_REVERSE);
     int name_width=width-suffix_width;
     if (name_width<0) name_width=0;
     int len=(int)strlen(name);
@@ -420,6 +424,7 @@ static void draw_tree_entry(const Entry *e,int y,int x,int width)
         if ((int)strlen(job)<=width-shown-suffix_width)
             label(y,x+shown+suffix_width,job,width-shown-suffix_width);
     }
+    if (selected) attroff(A_REVERSE);
 }
 
 static int same_lineage(const Entry *a,const Entry *b)
@@ -487,10 +492,6 @@ static void aquarium(const View *v,int first,int lanes,int split,int sel,double 
                 (sel==i ? A_NORMAL : A_DIM));
         label(name_y,nx,name,shown);
         if (length>shown) mvaddstr(name_y,nx+shown-3,"...");
-        attrset(ink(fish_ink(e)));
-        y=3+slot;
-        if (sel==i) attron(A_REVERSE);
-        draw_tree_entry(e,y,split+2,COLS-split-3);
         attrset(A_NORMAL);
     }
 }
@@ -682,7 +683,9 @@ int ui_run(void)
             if (getch()=='q') break;
             continue;
         }
-        int bottom=LINES-LOG_PREVIEW_ROWS-3, lanes=((bottom-5)/FISH_ROWS)*2,split=(COLS*69+50)/100;
+        int bottom=LINES-LOG_PREVIEW_ROWS-3;
+        int list_rows=bottom-4, fish_slots=((bottom-5)/FISH_ROWS)*2;
+        int split=(COLS*69+50)/100;
         size_t page=(size_t)(LINES-3);
         size_t last=event_count>page ? event_count-page : 0;
         size_t top=log_top<last ? log_top : last;
@@ -717,15 +720,25 @@ int ui_run(void)
             }
             continue;
         }
-        int first=sel/lanes*lanes;
-        int end=first+lanes<v->n ? first+lanes : v->n;
+        int first=sel/list_rows*list_rows;
+        int end=first+list_rows<v->n ? first+list_rows : v->n;
+        int fish_first=first+(sel-first)/fish_slots*fish_slots;
+        int fish_end=fish_first+fish_slots<end ? fish_first+fish_slots : end;
         attrset(ink(WATER) | A_BOLD);
         mvaddstr(0,1,"PROCESS AQUARIUM");
         attrset(A_NORMAL);
         if (system_ok) mvprintw(0,22,"CPU %.1f%%   MEM %ld/%ld KiB",sys.cpu_usage,sys.used_memory,sys.total_memory);
         fish_legend();
         seabed(bottom-2,split,now-start);
-        aquarium(v,first,lanes,split,sel,now-start,mode==DETAILS && sel<v->n);
+        aquarium(v,fish_first,fish_end-fish_first,split,sel,now-start,mode==DETAILS && sel<v->n);
+        if (mode==BROWSE) {
+            for (int i=first;i<end;++i) {
+                const Entry *e=&v->items[i];
+                attrset(ink(fish_ink(e)));
+                draw_tree_entry(e,3+i-first,split+2,COLS-split-3,sel==i);
+            }
+            attrset(A_NORMAL);
+        }
         if (mode==DETAILS && sel<v->n) details(v->items+sel,bottom,split);
         if (mode!=REGISTER) {
             panel(2,0,bottom-1,split-1," Aquarium ",WATER);
@@ -733,8 +746,8 @@ int ui_run(void)
                   " Output Console [w] " : " Jobs / Processes ",JOB_FRAME);
             if (mode==BROWSE) {
                 char pager[40];
-                int pages=(v->n+lanes-1)/lanes;
-                snprintf(pager,sizeof(pager)," < %d / %d > ",pages ? first/lanes+1 : 0,pages);
+                int pages=(v->n+list_rows-1)/list_rows;
+                snprintf(pager,sizeof(pager)," < %d / %d > ",pages ? first/list_rows+1 : 0,pages);
                 attrset(ink(JOB_FRAME) | A_BOLD);
                 mvaddstr(bottom-1,COLS-2-(int)strlen(pager),pager);
                 attrset(A_NORMAL);
@@ -788,12 +801,12 @@ int ui_run(void)
         if (k==KEY_DOWN && sel+1<v->n) ++sel;
         if (k==KEY_UP && sel>0) --sel;
         if (k==KEY_RIGHT && end<v->n) sel=end;
-        if (k==KEY_LEFT && first>0) sel=first-lanes;
+        if (k==KEY_LEFT && first>0) sel=first-list_rows;
         if (v->n && (k=='\n' || k==KEY_ENTER)) {mode=DETAILS; log_focus=0;}
         if (k==KEY_MOUSE) {
             MEVENT m;
             if (getmouse(&m)!=OK || !(m.bstate&BUTTON1_PRESSED)) continue;
-            for (int i=first;i<end;++i) {
+            for (int i=fish_first;i<fish_end;++i) {
                 const FishHit *hit=&hits[i];
                 if (m.y>=hit->y && m.y<hit->y+hit->body_rows &&
                     m.x>=hit->x && m.x<hit->x+hit->body_width) {
