@@ -18,7 +18,7 @@ int scheduler_get_decision(int id, SchedulerDecision *decision);
 /* main 이 scheduler_start 에 넘기는 기본 동시 실행 수 */
 #define SCHEDULER_DEFAULT_MAX_RUNNING 3
 #define SCHEDULER_MAX_RUNNING_LIMIT 64   /* max_running 허용 상한 */
-#define SCHEDULER_MAX_JOBS 1024          /* 한 번 실행 중 등록 가능한 작업 수(이력 포함) */
+#define SCHEDULER_MAX_JOBS 4096          /* 한 번 실행 중 등록 가능한 작업 수(이력 포함) */
 #define SCHEDULER_MAX_ARGS 1024          /* argv 최대 개수 */
 #define SCHEDULER_STOP_GRACE_MS 2000     /* stop_job: SIGTERM 후 SIGKILL 까지 유예 */
 #define SCHEDULER_SHUTDOWN_GRACE_MS 1000 /* scheduler_stop: 프로그램 종료 시 유예 */
@@ -51,7 +51,9 @@ int scheduler_pause_job(int job_id);
 int scheduler_resume_job(int job_id);
 int scheduler_stop_job(int job_id);
 /* Include queued and completed jobs; copy at most cap, return count or -errno.
- * job_id 오름차순. 작업이 cap 보다 많으면 가장 최근 cap 개를 복사한다.
+ * job_id 오름차순. 작업이 cap 보다 많으면 아직 끝나지 않은 작업(QUEUED/RUNNING/PAUSED/
+ * STOPPING)을 먼저 모두 포함하고, 남는 자리를 가장 최근에 끝난 작업으로 채운다
+ * (오래 실행 중인 작업이 목록에서 사라져 제어할 수 없게 되는 것을 막기 위함).
  * 최종 상태 의미:
  *   FINISHED  exit(0) 으로 정상 종료
  *   FAILED    0 이 아닌 종료 코드, 요청하지 않은 시그널 종료, exec 실패(exit_code 127)
