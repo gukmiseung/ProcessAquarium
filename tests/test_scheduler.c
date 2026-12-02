@@ -924,6 +924,32 @@ static int rm_entry(const char *path, const struct stat *sb, int flag, struct FT
     return remove(path);
 }
 
+
+/* ====================== 개선: 긴 목록에서도 진행 중 작업 유지 ====================== */
+
+static void test_get_jobs_keeps_live_jobs(void)
+{
+    START(3);
+    int longjob = add_child(0, "sleep", "4000", NULL, NULL);     /* 가장 오래된 작업, 계속 실행 중 */
+    int last = 0;
+    for (int i = 0; i < 300; ++i) last = add_child(1, "exit", "0", NULL, NULL);
+    CHECK(wait_done(last, 15000, NULL) == 0, "short jobs did not finish");
+    JobInfo list[256];
+    int n = scheduler_get_jobs(list, 256);
+    CHECK(n == 256, "get_jobs returned %d, want 256", n);
+    int found = 0, ascending = 1;
+    for (int i = 0; i < n; ++i) {
+        if (list[i].job_id == longjob) found = 1;
+        if (i && list[i].job_id <= list[i - 1].job_id) ascending = 0;
+    }
+    CHECK(found, "long-running job #%d dropped from a truncated list", longjob);
+    CHECK(ascending, "list not in job_id order");
+    CHECK(n > 0 && list[n - 1].job_id == last, "newest finished job missing");
+    CHECK(scheduler_stop_job(longjob) == 0, "long job must stay controllable");
+    CHECK(wait_done(longjob, 4000, NULL) == 0, "long job did not stop");
+    scheduler_stop();
+}
+
 /* ====================== main ====================== */
 
 typedef struct { const char *name; void (*fn)(void); } TestCase;
@@ -961,6 +987,7 @@ int main(int argc, char **argv)
         {"file logging (stdout/stderr files, history.log)", test_file_logging},
         {"file logging disabled / bad directory", test_file_logging_options},
         {"process group cleanup after leader exit", test_group_cleanup_after_leader_exit},
+        {"get_jobs keeps live jobs when truncated", test_get_jobs_keeps_live_jobs},
     };
     int failed_tests = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

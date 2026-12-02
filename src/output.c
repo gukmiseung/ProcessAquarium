@@ -307,7 +307,7 @@ static void push_record_locked(JobLog *log, int stream, const char *text, size_t
     if (log->count < OUTPUT_LOG_CAPACITY) {
         /* 아직 가득 차지 않았으면 head 는 항상 0 이므로 realloc 으로 늘려도 안전 */
         if (log->count == log->alloc) {
-            size_t n = log->alloc ? log->alloc * 2 : 16;
+            size_t n = log->alloc ? log->alloc * 2 : 4;   /* 출력이 적은 작업은 2KB 만 사용 */
             if (n > OUTPUT_LOG_CAPACITY) n = OUTPUT_LOG_CAPACITY;
             OutputLog *p = realloc(log->records, n * sizeof(*p));
             if (!p) return;          /* 메모리 부족: 이 레코드는 버린다 (sequence 는 증가) */

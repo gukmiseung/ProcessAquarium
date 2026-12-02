@@ -38,6 +38,7 @@ static void test_hrrn(void)
     const char *const slow[] = {"/bin/sleep", "0.45", NULL};
     const char *const fast[] = {"/bin/sleep", "0.01", NULL};
     const char *const gate[] = {"/bin/sleep", "90", NULL};
+    scheduler_set_log_dir(NULL);   /* 테스트가 ./logs 를 남기지 않도록 파일 로그 끔 */
     assert(scheduler_start(1) == 0);
     int first = scheduler_add_job(slow, SCHEDULER_AUTO_PRIORITY);
     wait_status(first, JOB_FINISHED);

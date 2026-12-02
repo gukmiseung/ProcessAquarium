@@ -1012,11 +1012,24 @@ int scheduler_get_jobs(JobInfo *list, size_t cap)
     if (cap == 0) return 0;
     if (!list) return -EINVAL;
     pthread_mutex_lock(&sched_lock);
-    /* 작업이 cap 보다 많으면 가장 최근 cap 개를 job_id 오름차순으로 복사 */
-    size_t n = job_count < cap ? job_count : cap;
-    size_t first = job_count - n;
-    for (size_t i = 0; i < n; ++i)
-        list[i] = jobs[first + i]->info;
+    /* 목록이 cap 에 들어가면 전부 복사. 넘치면 끝나지 않은 작업을 우선 포함하고
+     * 남는 자리를 최근 종료 작업으로 채운다. 결과는 항상 job_id 오름차순. */
+    size_t live = 0;
+    for (size_t i = 0; i < job_count; ++i)
+        if (!is_terminal(jobs[i]->info.status)) ++live;
+    size_t done_total = job_count - live;
+    size_t done_keep = live >= cap ? 0 : cap - live;
+    if (done_keep > done_total) done_keep = done_total;
+    size_t done_skip = done_total - done_keep;      /* 가장 오래된 종료 작업부터 생략 */
+
+    size_t n = 0;
+    for (size_t i = 0; i < job_count && n < cap; ++i) {
+        if (is_terminal(jobs[i]->info.status) && done_skip > 0) {
+            --done_skip;
+            continue;
+        }
+        list[n++] = jobs[i]->info;
+    }
     pthread_mutex_unlock(&sched_lock);
     return (int)n;
 }
