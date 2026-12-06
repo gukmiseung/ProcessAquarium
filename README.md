@@ -154,7 +154,7 @@ logs/run-<시각>-<pid>/
 | --- | --- | --- |
 | 김민서 | UI 및 프로세스 시각화 | `src/ui.c`, `include/ui.h`, `tests/test_ui.c`, `tests/mock_backend.c` |
 | 국미승 | 스케줄러 및 출력 수집 | `src/scheduler.c`, `src/output.c`, `src/output_internal.h`, 관련 헤더, `tests/test_scheduler.c`, `tests/test_hrrn.c` |
-| 박세랑 | 모니터링 및 통합 | `src/monitor.c`, `src/main.c`, `include/monitor.h`, `tests/test_monitor.c`, `Makefile` |
+| 박세랑 | 모니터링 | `src/monitor.c`, `src/main.c`, `include/monitor.h`, `tests/test_monitor.c`, `Makefile` |
 
 공통 헤더와 모듈 인터페이스를 먼저 정의한 뒤 담당 기능을 독립적으로 개발했습니다. 스케줄러와 모니터링 기능은 feature 브랜치에서 개발하여 Pull Request로 통합하고, 통합 이후 UI와 스케줄러를 개선했습니다.
 
