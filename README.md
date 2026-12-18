@@ -2,6 +2,8 @@
 
 Linux 프로세스를 수족관으로 시각화하고, 작업을 직접 등록·실행·제어하는 ELEC462 System Programming Team 6 프로젝트입니다. C와 ncurses를 사용해 실시간 프로세스 모니터링과 사용자 공간 작업 스케줄링을 구현했습니다.
 
+---
+
 ## 주요 기능
 
 | 기능 | 설명 |
@@ -12,6 +14,38 @@ Linux 프로세스를 수족관으로 시각화하고, 작업을 직접 등록·
 | 프로세스 제어 | 등록한 작업의 일시정지, 재개, 취소 및 프로세스 그룹 관리 |
 | 실시간 출력 확인 | 작업별 stdout·stderr를 수집하여 출력 콘솔에 표시 |
 | 실행 기록 및 로그 관리 | 작업 상태 변경, 대기·실행 시간 및 출력 로그 기록 |
+
+---
+
+## 실행화면
+
+120열 × 35행 터미널에서 실행한 화면입니다.
+
+### 수족관 화면
+
+![수족관 메인 화면](docs/screenshots/screenshot_main.png)
+
+초록은 실행 중(`vmstat 1 120`, `sleep 60`), 노랑은 대기 중(`sleep 30`, `sleep 45`), 빨강은 일시정지(`sleep 90`), 파랑은 그 외 프로세스입니다. 동시 실행 제한(3개)에 따라 나머지 작업은 대기 큐에 남습니다.
+
+### 작업 출력 콘솔
+
+![작업 출력 콘솔](docs/screenshots/screenshot_console.png)
+
+작업을 선택하고 Enter를 누르면 실행 시간과 stdout·stderr 출력을 실시간으로 확인할 수 있습니다.
+
+### 작업 등록
+
+![작업 등록 화면](docs/screenshots/screenshot_register.png)
+
+`a` 키를 눌러 명령어와 인자를 입력하면 HRRN 방식으로 자동 스케줄링됩니다.
+
+### 이벤트 로그
+
+![이벤트 로그](docs/screenshots/screenshot_log.png)
+
+`l` 키로 작업 등록, 시작, 일시정지 등 상태 변경 이력을 확인합니다.
+
+---
 
 ## 개발 환경 및 실행
 
@@ -29,6 +63,8 @@ make
 ```
 
 터미널은 최소 76열 × 21행이 필요합니다. 수족관과 작업 목록을 함께 보기 위해 120열 × 35행 이상을 권장합니다.
+
+---
 
 ## 사용법
 
@@ -61,6 +97,8 @@ make
 
 명령어는 공백과 탭으로 구분됩니다. 셸을 거치지 않으므로 파이프(`|`), 리다이렉션(`>`), 와일드카드 및 따옴표 해석은 지원하지 않습니다.
 
+---
+
 ## 시스템 구조
 
 ```text
@@ -88,6 +126,8 @@ main: monitor_start → scheduler_start(3) → ui_run
 | 파일 기록 | 큐에 쌓인 출력 및 이벤트 로그를 파일에 기록 |
 
 공유 데이터는 mutex로 보호하고, 작업 및 이벤트 알림에는 condition variable을 사용합니다. 스케줄러와 출력 모듈의 잠금 순서는 scheduler mutex → output mutex → file queue mutex로 유지합니다.
+
+---
 
 ## 구현 방식
 
@@ -135,6 +175,8 @@ logs/run-<시각>-<pid>/
 
 `logs/`는 `.gitignore`에 포함되어 있습니다.
 
+---
+
 ## 주요 시스템 프로그래밍 기술
 
 | 기술 | 주요 함수 및 활용 |
@@ -152,35 +194,14 @@ logs/run-<시각>-<pid>/
 
 | 담당 | 역할 | 담당 파일 |
 | --- | --- | --- |
-| 김민서 | UI 및 프로세스 시각화 | `src/ui.c`, `include/ui.h`, `tests/test_ui.c`, `tests/mock_backend.c` |
+| 김민서 | UI 및 프로세스 시각화 | `src/ui.c`, `include/ui.h`, `tests/test_ui.c`, `tests/mock_backend.c`, `Makefile` |
 | 국미승 | 스케줄러 및 출력 수집 | `src/scheduler.c`, `src/output.c`, `src/output_internal.h`, 관련 헤더, `tests/test_scheduler.c`, `tests/test_hrrn.c` |
-| 박세랑 | 모니터링 | `src/monitor.c`, `src/main.c`, `include/monitor.h`, `tests/test_monitor.c`, `Makefile` |
+| 박세랑 | 모니터링 | `src/monitor.c`, `src/main.c`, `include/monitor.h`, `tests/test_monitor.c` |
 
 공통 헤더와 모듈 인터페이스를 먼저 정의한 뒤 담당 기능을 독립적으로 개발했습니다. 스케줄러와 모니터링 기능은 feature 브랜치에서 개발하여 Pull Request로 통합하고, 통합 이후 UI와 스케줄러를 개선했습니다.
-
-## 테스트
-
-```bash
-make test             # 모니터링 및 스케줄러 테스트
-make test-scheduler   # 스케줄러 17개 시나리오 및 HRRN 테스트
-make test-monitor     # 모니터링 데이터 수집 및 상태 확인
-make test-ui          # Mock Backend 기반 수동 UI 테스트
-```
-
-스케줄러 테스트는 실제 프로세스를 실행하여 우선순위, 동시 실행 제한, 일시정지·재개·취소, 실행 실패, 출력 수집, 로그 저장 및 종료 정리를 검증합니다. HRRN 테스트는 실행 시간 기반 배정과 30초 대기 작업 보호 정책을 확인하며 실제 대기 시간을 포함합니다.
-
-개발 과정에서 ThreadSanitizer(`-fsanitize=thread`)와 AddressSanitizer(`-fsanitize=address,undefined`)를 이용한 점검도 수행했습니다.
-
-Valgrind 사용 시 `--child-silent-after-fork=yes` 옵션을 사용합니다. `--error-exitcode` 옵션은 exec 실패 테스트에서 기대하는 종료 코드(127)에 영향을 줄 수 있습니다.
 
 ### 코드 규모 확인
 
 ```bash
 cloc --include-lang=C .
-```
-
-### 빌드 결과물 정리
-
-```bash
-make clean
 ```
